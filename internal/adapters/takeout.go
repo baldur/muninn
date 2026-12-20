@@ -7,15 +7,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	iofs "io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// Takeout reads a Google Takeout zip (one of the parts, if Takeout split
-// the export). Products are recognised by file shape rather than folder
+// Takeout reads a Google Takeout export: a zip (one of the parts, if Takeout split
+// the export) or the unpacked folder. Products are recognised by file shape rather than folder
 // names, because Takeout localises folder names to the account's language.
 //
 //	*.mbox                                   → gmail emails (same items as a direct mbox drop)
@@ -25,7 +28,7 @@ import (
 //	*.ics                                    → google-calendar events
 //	Google Photos sidecars (*.json with photoTakenTime) → google-photos photo metadata
 //
-// Media files stay in the zip in raw/; items point at them by zip path.
+// Media files stay in raw/; items point at them by path ("zip:" or "file:").
 //
 // Built from Google's documented and commonly observed formats, not from a
 // real export: run `muninn sniff` on a Takeout zip to compare when a
@@ -35,22 +38,59 @@ type Takeout struct{}
 func (Takeout) Name() string     { return "google-takeout" }
 func (Takeout) Provider() string { return "google" }
 
-func (Takeout) Detect(p *Probe) bool { return anyPrefix(p.ZipNames, "Takeout/") }
+func (Takeout) Detect(p *Probe) bool {
+	return anyPrefix(p.ZipNames, "Takeout/") || anyPrefix(p.DirNames, "Takeout/")
+}
 
-func (Takeout) Extract(ctx context.Context, zpath string, emit func(Record) error) error {
-	zr, err := zip.OpenReader(zpath)
+// tfile is one file of a Takeout export, inside a zip or an unpacked folder.
+type tfile struct {
+	Name   string // slash-separated, relative to the zip or folder root
+	prefix string // locator scheme: "zip:" or "file:"
+	open   func() (io.ReadCloser, error)
+}
+
+func (f *tfile) Open() (io.ReadCloser, error) { return f.open() }
+func (f *tfile) loc() string                  { return f.prefix + f.Name }
+
+// takeoutFiles lists an export's files, from a zip or an unpacked folder.
+func takeoutFiles(root string) ([]*tfile, func(), error) {
+	if st, err := os.Stat(root); err == nil && st.IsDir() {
+		var fs []*tfile
+		err := filepath.WalkDir(root, func(p string, d iofs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !d.Type().IsRegular() {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, p)
+			fs = append(fs, &tfile{Name: filepath.ToSlash(rel), prefix: "file:", open: func() (io.ReadCloser, error) { return os.Open(p) }})
+			return nil
+		})
+		return fs, func() {}, err
+	}
+	zr, err := zip.OpenReader(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	var fs []*tfile
+	for _, zf := range zr.File {
+		fs = append(fs, &tfile{Name: zf.Name, prefix: "zip:", open: zf.Open})
+	}
+	return fs, func() { zr.Close() }, nil
+}
+
+func (Takeout) Extract(ctx context.Context, root string, emit func(Record) error) error {
+	files, done, err := takeoutFiles(root)
 	if err != nil {
 		return err
 	}
-	defer zr.Close()
+	defer done()
 	read := 0
-	for _, f := range zr.File {
+	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		name := f.Name
 		lower := strings.ToLower(name)
-		var fn func(context.Context, *zip.File, func(Record) error) (bool, error)
+		var fn func(context.Context, *tfile, func(Record) error) (bool, error)
 		switch {
 		case strings.HasSuffix(lower, ".mbox"):
 			fn = takeoutMbox
@@ -79,18 +119,18 @@ func (Takeout) Extract(ctx context.Context, zpath string, emit func(Record) erro
 	return nil
 }
 
-func takeoutMbox(ctx context.Context, f *zip.File, emit func(Record) error) (bool, error) {
+func takeoutMbox(ctx context.Context, f *tfile, emit func(Record) error) (bool, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return false, err
 	}
 	defer rc.Close()
-	return true, extractMbox(ctx, rc, "zip:"+f.Name+"#", emit)
+	return true, extractMbox(ctx, rc, f.loc()+"#", emit)
 }
 
 // ---- Chrome ----
 
-func takeoutChrome(ctx context.Context, f *zip.File, emit func(Record) error) (bool, error) {
+func takeoutChrome(ctx context.Context, f *tfile, emit func(Record) error) (bool, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return false, err
@@ -114,7 +154,7 @@ func takeoutChrome(ctx context.Context, f *zip.File, emit func(Record) error) (b
 			Provider: "chrome", Kind: "web-visit",
 			ExternalID: fmt.Sprintf("%d|%s", h.TimeUsec, h.URL),
 			Time:       t, Title: h.Title, Body: h.URL,
-			Locator: fmt.Sprintf("zip:%s#%d", f.Name, i),
+			Locator: fmt.Sprintf("%s#%d", f.loc(), i),
 			Meta:    map[string]any{"url": h.URL, "transition": h.Transition},
 		}
 		if err := emit(Record{Item: it}); err != nil {
@@ -126,7 +166,7 @@ func takeoutChrome(ctx context.Context, f *zip.File, emit func(Record) error) (b
 
 // ---- My Activity, YouTube history, Photos sidecars (all .json) ----
 
-func takeoutJSON(ctx context.Context, f *zip.File, emit func(Record) error) (bool, error) {
+func takeoutJSON(ctx context.Context, f *tfile, emit func(Record) error) (bool, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return false, err
@@ -163,7 +203,7 @@ func firstNonSpace(br *bufio.Reader) (byte, error) {
 // takeoutActivity reads My Activity style arrays: YouTube watch/search
 // history, Search, Maps, Assistant... Each entry has header (the product),
 // title, optional titleUrl and subtitles, and time.
-func takeoutActivity(f *zip.File, r io.Reader, emit func(Record) error) (bool, error) {
+func takeoutActivity(f *tfile, r io.Reader, emit func(Record) error) (bool, error) {
 	dec := json.NewDecoder(r)
 	if _, err := dec.Token(); err != nil { // [
 		return false, nil
@@ -214,7 +254,7 @@ func takeoutActivity(f *zip.File, r io.Reader, emit func(Record) error) (bool, e
 			ExternalID: e.Time + "|" + e.Title,
 			Time:       t, Title: e.Title,
 			Body:    strings.Join(channel, "; "),
-			Locator: fmt.Sprintf("zip:%s#%d", f.Name, n),
+			Locator: fmt.Sprintf("%s#%d", f.loc(), n),
 			Meta:    map[string]any{"header": e.Header, "url": e.TitleURL, "products": e.Products},
 		}
 		if len(e.Details) > 0 {
@@ -230,7 +270,7 @@ func takeoutActivity(f *zip.File, r io.Reader, emit func(Record) error) (bool, e
 
 // takeoutPhotoSidecar reads the metadata Google Photos writes next to each
 // photo or video (IMG_1234.jpg.json, or ...supplemental-metadata.json).
-func takeoutPhotoSidecar(f *zip.File, r io.Reader, emit func(Record) error) (bool, error) {
+func takeoutPhotoSidecar(f *tfile, r io.Reader, emit func(Record) error) (bool, error) {
 	var s struct {
 		Title          string `json:"title"`
 		Description    string `json:"description"`
@@ -261,7 +301,7 @@ func takeoutPhotoSidecar(f *zip.File, r io.Reader, emit func(Record) error) (boo
 		Provider: "google-photos", Kind: "photo",
 		ExternalID: s.Title + "|" + s.PhotoTakenTime.Timestamp, // the same photo in two albums is one item
 		Time:       t, Title: s.Title, Body: s.Description, People: people,
-		Locator: "zip:" + media,
+		Locator: f.prefix + media,
 		Meta:    map[string]any{"album_path": path.Dir(f.Name)},
 	}
 	if s.GeoData.Latitude != 0 || s.GeoData.Longitude != 0 {
@@ -274,7 +314,7 @@ var reSupplemental = regexp.MustCompile(`\.supplemental-metadata.*$|\.supp[a-z-]
 
 // ---- Location ----
 
-func takeoutSemantic(ctx context.Context, f *zip.File, emit func(Record) error) (bool, error) {
+func takeoutSemantic(ctx context.Context, f *tfile, emit func(Record) error) (bool, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return false, err
@@ -358,7 +398,7 @@ func takeoutSemantic(ctx context.Context, f *zip.File, emit func(Record) error) 
 		default:
 			continue
 		}
-		it.Locator = fmt.Sprintf("zip:%s#%d", f.Name, i)
+		it.Locator = fmt.Sprintf("%s#%d", f.loc(), i)
 		if err := emit(Record{Item: it}); err != nil {
 			return true, err
 		}
@@ -369,7 +409,7 @@ func takeoutSemantic(ctx context.Context, f *zip.File, emit func(Record) error) 
 
 // ---- Calendar ----
 
-func takeoutICS(ctx context.Context, f *zip.File, emit func(Record) error) (bool, error) {
+func takeoutICS(ctx context.Context, f *tfile, emit func(Record) error) (bool, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return false, err
@@ -385,7 +425,7 @@ func takeoutICS(ctx context.Context, f *zip.File, emit func(Record) error) (bool
 			Provider: "google-calendar", Kind: "event",
 			ExternalID: ev["UID"] + "|" + ev["RECURRENCE-ID"],
 			Title:      ev["SUMMARY"], Body: ev["DESCRIPTION"], Place: ev["LOCATION"],
-			Locator: fmt.Sprintf("zip:%s#%d", f.Name, i),
+			Locator: fmt.Sprintf("%s#%d", f.loc(), i),
 			Meta:    map[string]any{"calendar": calendar, "recurring": ev["RRULE"] != ""},
 		}
 		if ev["UID"] == "" {

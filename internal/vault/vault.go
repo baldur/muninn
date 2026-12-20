@@ -28,6 +28,7 @@ type Config struct {
 	FinHome     string            `toml:"fin_home"`
 	FinHandoff  bool              `toml:"fin_handoff"` // copy financial documents into fin's inbox; off unless set, and needs fin_home
 	Models      map[string]string `toml:"models"`      // recipe -> MachineFriends model name, overriding the automatic pick
+	RawRoots    []string          `toml:"raw_roots"`   // other places raw/ exports may live (an external drive)
 	Engine      Engine            `toml:"engine"`
 }
 
@@ -64,6 +65,37 @@ func (v *Vault) Path(parts ...string) string {
 	return filepath.Join(append([]string{v.Root}, parts...)...)
 }
 
+// RawFile finds an export's raw path (as the ledger records it, "raw/...")
+// in the vault or, once moved, under one of raw_roots, which mirror the
+// vault's raw/ layout. It returns the vault path if none has it, and
+// whether it was found.
+func (v *Vault) RawFile(rel string) (string, bool) {
+	p := v.Path(rel)
+	if _, err := os.Stat(p); err == nil {
+		return p, true
+	}
+	sub, err := filepath.Rel("raw", rel)
+	if err != nil || sub == ".." || filepath.IsAbs(sub) || len(sub) >= 2 && sub[:2] == ".." {
+		return p, false
+	}
+	for _, root := range v.Config.RawRoots {
+		q := filepath.Join(expandHome(root), sub)
+		if _, err := os.Stat(q); err == nil {
+			return q, true
+		}
+	}
+	return p, false
+}
+
+func expandHome(p string) string {
+	if len(p) >= 2 && p[:2] == "~/" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
 func (v *Vault) Inbox() string     { return v.Path("inbox") }
 func (v *Vault) Raw() string       { return v.Path("raw") }
 func (v *Vault) Processed() string { return v.Path("processed") }
@@ -95,6 +127,12 @@ owner_emails = []
 # fin_home = "~/finance"
 # Copy statements, payslips, receipts and bills into fin's inbox once classified.
 fin_handoff = false
+
+# Where raw exports may live once moved off this disk. Each root mirrors
+# the vault's raw/ folder: move raw/google/2026-06-15-ab12cd34 to
+# /Volumes/archive/muninn-raw/google/2026-06-15-ab12cd34 and list
+# "/Volumes/archive/muninn-raw" here. "muninn raw" shows where each export is.
+# raw_roots = ["/Volumes/archive/muninn-raw"]
 
 # What runs the model work. "machinefriends" schedules it around your use of
 # the Mac and checks results with a second model; "ollama" calls a local

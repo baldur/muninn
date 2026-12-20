@@ -41,8 +41,9 @@ Usage: muninn <command> [flags]
   request PROVIDER [--date DATE] [--account NAME] [--note TEXT]
                           record that you asked a provider for your data
   providers               where to request each provider's data
+  raw [--verify]          where each export's raw files are (vault, an external raw_root, missing)
   reprocess [--all]       read stored exports again with today's readers (no duplicates)
-  sniff FILE [--depth N] [--entry PATH]
+  sniff FILE|DIR [--depth N] [--entry PATH]
                           a file's structure (keys, columns, counts), never its values:
                           safe to share when a reader for a new format is needed
   work ...                enrich with local models via MachineFriends (muninn work for more)
@@ -83,6 +84,7 @@ var commands = map[string]func([]string, io.Writer) error{
 	"work":      cmdWork,
 	"reprocess": cmdReprocess,
 	"sniff":     cmdSniff,
+	"raw":       cmdRaw,
 }
 
 type env struct {
@@ -359,7 +361,10 @@ func cmdInbox(args []string, out io.Writer) error {
 		if f.Duplicate {
 			note, dups = "already gathered", dups+1
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", f.Rel, ingest.HumanSize(f.Size), f.Adapter, f.SHA256[:12], note)
+		if f.Dir {
+			note += fmt.Sprintf(" (folder, %s files)", num(f.Files))
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", f.Rel, ingest.HumanSize(f.Size), f.Adapter, strings.TrimPrefix(f.SHA256, "dir:")[:12], note)
 	}
 	tw.Flush()
 	fmt.Fprintf(out, "\n%d files, %s", len(files), ingest.HumanSize(total))

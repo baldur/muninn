@@ -13,6 +13,10 @@ owner_emails = ["you@example.com", "old-address@example.org"]
 # fin_home = "~/finance"
 fin_handoff = false
 
+# Other places raw exports live once moved off the vault's disk. Each root
+# mirrors raw/ (raw/google/2026-06-15-ab12cd34 → <root>/google/2026-06-15-ab12cd34).
+# raw_roots = ["/Volumes/archive/muninn-raw"]
+
 # What runs the model work.
 [engine]
 kind = "machinefriends"          # or "ollama"

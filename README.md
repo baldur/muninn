@@ -144,7 +144,7 @@ strava           ········░▒▒▓▓▓▒▒▓▓▓▓▓▓▓  
 | Source | How to get it | Becomes | Built from |
 |---|---|---|---|
 | Gmail mbox | Google Takeout → Mail | one item per message, with attachment names and hashes and thread keys; bulk mail kept and labelled, not dropped | real mboxrd behaviour |
-| Google Takeout | takeout.google.com | Gmail, Chrome history, YouTube watch/search history, My Activity, Location History (Semantic), Calendar, Photos metadata | published formats; localised folder names handled |
+| Google Takeout | takeout.google.com; drop the zips, or move the unpacked folder into the inbox (it is moved, not copied) | Gmail, Chrome history, YouTube watch/search history, My Activity, Location History (Semantic), Calendar, Photos metadata | published formats; localised folder names handled |
 | Strava | Settings → My Account → Download | activities | published format |
 | Documents | drop PDFs, Word files, text, images | document and image items with their text extracted | – |
 | my_google_life summaries | the pilot this grew from | model-made summaries attached to their emails | the pilot's code |
@@ -258,7 +258,8 @@ going by `ollama.go`. Keep it local-only.
 | `muninn request PROVIDER [--date DATE]` | record a data request |
 | `muninn providers` | where to request each provider's data |
 | `muninn reprocess [--all]` | read stored exports again with today's readers (no duplicates) |
-| `muninn sniff FILE [--depth N] [--entry PATH]` | an export's structure, never its values |
+| `muninn raw [--verify]` | where each export's raw files are: the vault, an external drive in `raw_roots`, or missing |
+| `muninn sniff FILE\|DIR [--depth N] [--entry PATH]` | an export's structure, never its values |
 | `muninn work install\|plan\|tick\|run\|status\|retry\|recipes` | the enrichment pipeline |
 
 Every command takes `--vault PATH`. The default is `$MUNINN_VAULT`, then `~/muninn-vault`.
@@ -278,6 +279,15 @@ Every command takes `--vault PATH`. The default is `$MUNINN_VAULT`, then `~/muni
 ```
 
 Each person has their own vault. The code knows nothing about you.
+
+An unpacked export folder (a Takeout of photos and video can be hundreds of
+GB) is moved into `raw/` as one export, never copied, with a
+`.manifest.tsv` of its files and sizes beside it. Once processed, raw
+exports can live on another drive: move `raw/<provider>/<pulled>-<sha8>`
+there, keeping that layout, and list the drive's folder in `raw_roots`.
+`muninn raw --verify` shows where every export is and checks folder
+exports against their manifests. The ledger, and everything derived, stays
+in the vault.
 
 ### Finance
 

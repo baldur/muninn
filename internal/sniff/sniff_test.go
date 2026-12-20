@@ -2,6 +2,7 @@ package sniff
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,6 +32,37 @@ func TestSniffZipLeaksNothing(t *testing.T) {
 		}
 	}
 	for _, secret := range []string{"SECRET", "Secret", "secret", "ada@", "2019-06-03", "Wedding"} {
+		if strings.Contains(s, secret) {
+			t.Errorf("leaked %q in:\n%s", secret, s)
+		}
+	}
+}
+
+// An unpacked export is described like a zip, with personal top-level names hidden.
+func TestSniffDirLeaksNothing(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"Takeout/Chrome/History.json":                       `{"Browser History": [{"title": "SECRET-TITLE", "time_usec": 1}]}`,
+		"Takeout/Google Photos/Secret Wedding Album/a.json": `{"title": "IMG_1.jpg"}`,
+		"Secret Holiday/clip.json":                          `{"k": "SECRET"}`,
+		"Secret Birthday.mp4":                               "x",
+	}
+	for name, body := range files {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(body), 0o644)
+	}
+	var out bytes.Buffer
+	if err := File(&out, root, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	s := out.String()
+	for _, want := range []string{"folder: 4 files", "Takeout/Chrome", "Browser History", ".mp4"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
+	}
+	for _, secret := range []string{"SECRET", "Secret", "Wedding", "Holiday", "Birthday"} {
 		if strings.Contains(s, secret) {
 			t.Errorf("leaked %q in:\n%s", secret, s)
 		}

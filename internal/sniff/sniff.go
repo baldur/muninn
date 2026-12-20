@@ -17,8 +17,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -38,6 +40,9 @@ func File(w io.Writer, p string, opt Options) error {
 	if opt.MaxSamples <= 0 {
 		opt.MaxSamples = 3
 	}
+	if st, err := os.Stat(p); err == nil && st.IsDir() {
+		return sniffDir(w, p, opt)
+	}
 	f, err := os.Open(p)
 	if err != nil {
 		return err
@@ -54,12 +59,59 @@ func File(w io.Writer, p string, opt Options) error {
 	return sniffStream(w, strings.ToLower(path.Ext(p)), f, "")
 }
 
+// entry is one file inside a zip or a folder.
+type entry struct {
+	name string // slash-separated, relative
+	size uint64
+	open func() (io.ReadCloser, error)
+}
+
 func sniffZip(w io.Writer, p string, opt Options) error {
 	zr, err := zip.OpenReader(p)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
+	var es []entry
+	for _, f := range zr.File {
+		if strings.HasSuffix(f.Name, "/") {
+			continue
+		}
+		es = append(es, entry{f.Name, f.UncompressedSize64, f.Open})
+	}
+	fmt.Fprintf(w, "zip: %d entries", len(zr.File))
+	return describe(w, es, opt)
+}
+
+// sniffDir describes an unpacked export (a Takeout folder, say) like a zip.
+// Top-level names are anonymised unless they are "Takeout": loose files and
+// folders next to it are often named by the person.
+func sniffDir(w io.Writer, root string, opt Options) error {
+	var es []entry
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if parts[0] != "Takeout" {
+			parts[0] = anonName(parts[0])
+		}
+		es = append(es, entry{strings.Join(parts, "/"), uint64(info.Size()), func() (io.ReadCloser, error) { return os.Open(p) }})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "folder: %d files", len(es))
+	return describe(w, es, opt)
+}
+
+func describe(w io.Writer, es []entry, opt Options) error {
 	type agg struct {
 		n    int
 		size uint64
@@ -67,11 +119,8 @@ func sniffZip(w io.Writer, p string, opt Options) error {
 	byExt := map[string]*agg{}
 	byDir := map[string]*agg{}
 	var total uint64
-	for _, f := range zr.File {
-		if strings.HasSuffix(f.Name, "/") {
-			continue
-		}
-		ext := strings.ToLower(path.Ext(f.Name))
+	for _, f := range es {
+		ext := strings.ToLower(path.Ext(f.name))
 		if ext == "" {
 			ext = "(none)"
 		}
@@ -79,9 +128,9 @@ func sniffZip(w io.Writer, p string, opt Options) error {
 			byExt[ext] = &agg{}
 		}
 		byExt[ext].n++
-		byExt[ext].size += f.UncompressedSize64
-		total += f.UncompressedSize64
-		parts := strings.Split(f.Name, "/")
+		byExt[ext].size += f.size
+		total += f.size
+		parts := strings.Split(f.name, "/")
 		d := strings.Join(parts[:min(opt.Depth, len(parts)-1)], "/")
 		if d == "" {
 			d = "."
@@ -90,9 +139,9 @@ func sniffZip(w io.Writer, p string, opt Options) error {
 			byDir[d] = &agg{}
 		}
 		byDir[d].n++
-		byDir[d].size += f.UncompressedSize64
+		byDir[d].size += f.size
 	}
-	fmt.Fprintf(w, "zip: %d entries, %s uncompressed\n\nby type:\n", len(zr.File), human(total))
+	fmt.Fprintf(w, ", %s uncompressed\n\nby type:\n", human(total))
 	for _, k := range sortedKeys(byExt) {
 		fmt.Fprintf(w, "  %-10s %7d  %s\n", k, byExt[k].n, human(byExt[k].size))
 	}
@@ -103,9 +152,9 @@ func sniffZip(w io.Writer, p string, opt Options) error {
 
 	// Look inside a few entries of each structured type.
 	samples := map[string]int{}
-	for _, f := range zr.File {
-		ext := strings.ToLower(path.Ext(f.Name))
-		if opt.Entry != "" && f.Name != opt.Entry {
+	for _, f := range es {
+		ext := strings.ToLower(path.Ext(f.name))
+		if opt.Entry != "" && f.name != opt.Entry {
 			continue
 		}
 		switch ext {
@@ -117,12 +166,12 @@ func sniffZip(w io.Writer, p string, opt Options) error {
 			continue
 		}
 		samples[ext]++
-		rc, err := f.Open()
+		rc, err := f.open()
 		if err != nil {
 			continue
 		}
-		fmt.Fprintf(w, "\n== a %s entry at depth %d, %s\n", ext, strings.Count(f.Name, "/"), human(f.UncompressedSize64))
-		parts := strings.Split(f.Name, "/")
+		fmt.Fprintf(w, "\n== a %s entry at depth %d, %s\n", ext, strings.Count(f.name, "/"), human(f.size))
+		parts := strings.Split(f.name, "/")
 		dir := strings.Join(parts[:min(opt.Depth, len(parts)-1)], "/")
 		if len(parts)-1 > opt.Depth {
 			dir += "/…"
@@ -130,7 +179,7 @@ func sniffZip(w io.Writer, p string, opt Options) error {
 		if dir != "" {
 			dir += "/"
 		}
-		fmt.Fprintf(w, "   name: %s%s\n", dir, anonName(path.Base(f.Name)))
+		fmt.Fprintf(w, "   name: %s%s\n", dir, anonName(path.Base(f.name)))
 		sniffStream(w, ext, rc, "   ")
 		rc.Close()
 	}

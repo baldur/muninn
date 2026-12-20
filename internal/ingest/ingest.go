@@ -34,6 +34,8 @@ type InboxFile struct {
 	Adapter   string
 	Provider  string
 	Duplicate bool // already in the ledger
+	Dir       bool // an unpacked export folder, ingested as one export
+	Files     int  // files in it, for a folder
 }
 
 // ListInbox scans the inbox. Hashes are cached by (path, size, mtime).
@@ -50,7 +52,28 @@ func ListInbox(v *vault.Vault, l *ledger.Ledger) ([]InboxFile, error) {
 			return nil
 		}
 		if d.IsDir() {
-			return nil
+			// A recognised export folder directly in the inbox (an unpacked
+			// Takeout) is one export. Other folders are walked file by file.
+			if filepath.Dir(p) != v.Inbox() {
+				return nil
+			}
+			a, err := adapters.Detect(p)
+			if err != nil || !adapters.DirAdapters[a.Name()] {
+				return nil
+			}
+			rel, _ := filepath.Rel(v.Inbox(), p)
+			sum, size, n, err := DirFingerprint(p)
+			if err != nil {
+				return err
+			}
+			f := InboxFile{Path: p, Rel: rel, Size: size, SHA256: sum, Adapter: a.Name(), Provider: a.Provider(), Dir: true, Files: n}
+			var c int
+			if err := l.DB.QueryRow("SELECT count(*) FROM exports WHERE sha256 = ?", sum).Scan(&c); err != nil {
+				return err
+			}
+			f.Duplicate = c > 0
+			out = append(out, f)
+			return filepath.SkipDir
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -94,6 +117,64 @@ func cachedHash(l *ledger.Ledger, path string, info fs.FileInfo) (string, error)
 	_, err = l.DB.Exec("INSERT OR REPLACE INTO inbox_hashes(path, size, mtime, sha256) VALUES (?, ?, ?, ?)",
 		path, info.Size(), info.ModTime().UnixNano(), sum)
 	return sum, err
+}
+
+// DirFingerprint identifies an export folder by its file list: relative
+// paths and sizes, not contents (hashing hundreds of GB on every `inbox`
+// would be slow). The same folder moved elsewhere has the same fingerprint.
+func DirFingerprint(root string) (sum string, size int64, files int, err error) {
+	type ent struct {
+		rel  string
+		size int64
+	}
+	var es []ent
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		es = append(es, ent{filepath.ToSlash(rel), info.Size()})
+		return nil
+	})
+	if err != nil {
+		return "", 0, 0, err
+	}
+	sort.Slice(es, func(i, j int) bool { return es[i].rel < es[j].rel })
+	h := sha256.New()
+	for _, e := range es {
+		fmt.Fprintf(h, "%s\x00%d\n", e.rel, e.size)
+		size += e.size
+	}
+	return "dir:" + hex.EncodeToString(h.Sum(nil)), size, len(es), nil
+}
+
+// writeManifest records a folder export's file list (path, size) next to
+// it in raw/, so a copy on another drive can be checked later.
+func writeManifest(root, dst string) error {
+	var b strings.Builder
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !d.Type().IsRegular() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		fmt.Fprintf(&b, "%s\t%d\n", filepath.ToSlash(rel), info.Size())
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, []byte(b.String()), 0o600)
 }
 
 func HashFile(path string) (string, error) {
@@ -169,10 +250,16 @@ func ingestOne(ctx context.Context, v *vault.Vault, l *ledger.Ledger, f InboxFil
 		pulled = info.ModTime().Format("2006-01-02")
 	}
 
-	relRaw := filepath.Join("raw", a.Provider(), pulled+"-"+f.SHA256[:8], filepath.Base(f.Path))
+	short := strings.TrimPrefix(f.SHA256, "dir:")[:8]
+	relRaw := filepath.Join("raw", a.Provider(), pulled+"-"+short, filepath.Base(f.Path))
 	if err := moveFile(f.Path, v.Path(relRaw)); err != nil {
 		res.Status, res.Err = "failed", err
 		return res
+	}
+	if f.Dir {
+		if err := writeManifest(v.Path(relRaw), v.Path(relRaw)+".manifest.tsv"); err != nil {
+			logError(v, 0, err)
+		}
 	}
 	_, _ = l.DB.Exec("DELETE FROM inbox_hashes WHERE path = ?", f.Path)
 
@@ -242,7 +329,8 @@ func Reprocess(ctx context.Context, v *vault.Vault, l *ledger.Ledger, statuses [
 	var results []Result
 	for _, e := range exps {
 		res := Result{File: e.name, ExportID: e.id, Provider: e.provider}
-		a, err := adapters.Detect(v.Path(e.path))
+		rawFile, _ := v.RawFile(e.path)
+		a, err := adapters.Detect(rawFile)
 		if err != nil {
 			res.Status, res.Err = "failed", err
 			results = append(results, res)
@@ -252,7 +340,7 @@ func Reprocess(ctx context.Context, v *vault.Vault, l *ledger.Ledger, statuses [
 		if progress != nil {
 			progress(fmt.Sprintf("export %d: %s via %s", e.id, e.name, a.Name()))
 		}
-		n, seen, d, err := Extract(ctx, v, l, a, e.id, a.Provider(), v.Path(e.path), progress)
+		n, seen, d, err := Extract(ctx, v, l, a, e.id, a.Provider(), rawFile, progress)
 		res.Items, res.SeenItems, res.Derivations = n, seen, d
 		status, errText := "ingested", ""
 		switch {

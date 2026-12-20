@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,7 +58,12 @@ type Probe struct {
 	Name     string   // base name, lower case
 	Head     []byte   // first 64 KiB
 	ZipNames []string // entry names, if the file is a zip
+	DirNames []string // file paths (slash-separated, relative), if it is a folder
+	IsDir    bool
 }
+
+// DirAdapters can read an unpacked export folder; others see single files only.
+var DirAdapters = map[string]bool{"google-takeout": true}
 
 type Adapter interface {
 	Name() string
@@ -86,6 +92,9 @@ func Detect(path string) (Adapter, error) {
 		return nil, err
 	}
 	for _, a := range Registry {
+		if p.IsDir && !DirAdapters[a.Name()] {
+			continue
+		}
 		if a.Detect(p) {
 			return a, nil
 		}
@@ -94,6 +103,18 @@ func Detect(path string) (Adapter, error) {
 }
 
 func NewProbe(path string) (*Probe, error) {
+	if st, err := os.Stat(path); err == nil && st.IsDir() {
+		p := &Probe{Path: path, Name: strings.ToLower(filepath.Base(path)), IsDir: true}
+		err := filepath.WalkDir(path, func(q string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			rel, _ := filepath.Rel(path, q)
+			p.DirNames = append(p.DirNames, filepath.ToSlash(rel))
+			return nil
+		})
+		return p, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err

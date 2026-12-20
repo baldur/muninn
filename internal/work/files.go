@@ -91,7 +91,7 @@ func (t *Ticker) renderFile(ctx context.Context, u pendingUnit, budget int) (str
 	if err != nil {
 		return "", nil, err
 	}
-	raw := t.V.Path(rawPath)
+	raw, _ := t.V.RawFile(rawPath)
 	switch {
 	case strings.HasPrefix(u.Key, "doc:"):
 		header := fmt.Sprintf("Document file: %s\nFormat: %s, %d characters of text\n\n", title, format, len(body))
@@ -222,7 +222,7 @@ func handOffToFin(ctx context.Context, tx *sql.Tx, v *vault.Vault, itemID int64)
 		itemID).Scan(&rawPath, &sha); err != nil {
 		return false, err
 	}
-	src := v.Path(rawPath)
+	src, _ := v.RawFile(rawPath)
 	dst := filepath.Join(inbox, filepath.Base(src))
 	if _, err := os.Stat(dst); err == nil {
 		dst = filepath.Join(inbox, sha[:8]+"-"+filepath.Base(src))
