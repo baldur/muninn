@@ -82,6 +82,7 @@ var Registry = []Adapter{
 	Strava{},
 	Takeout{},
 	Documents{},
+	Archive{}, // any other zip: unpacked, each file read as if dropped loose
 	storeOnly{name: "unknown", provider: "unknown", detect: func(*Probe) bool { return true }},
 }
 

@@ -37,7 +37,7 @@ code, schemas, prompts, plans and synthetic fixtures.
 - `cmd/muninn`: entry point.
 - `internal/cli`: commands (`status`, `sources`, `inbox`, `ingest`, `coverage`, `request`, `providers`).
 - `internal/ingest`: inbox → raw/ → ledger; hashing, dedupe, extraction loop.
-- `internal/adapters`: one file per source format (gmail, takeout, strava, documents, pilot). `Detect(*Probe)` plus a streaming `Extract`. See docs/adapters.md.
+- `internal/adapters`: one file per source format (gmail, takeout, strava, documents, pilot), plus `archive.go` (any other zip, unpacked; entries read like loose files) and `records.go` (JSON/CSV cut into model-sized slices for records-describe). `Detect(*Probe)` plus a streaming `Extract`. See docs/adapters.md.
 - `internal/sniff`: structure-only description of exports. Its test checks that no values leak; keep it that way.
 - `internal/ledger`: SQLite (ncruces/go-sqlite3, pure Go). `schema.sql` is migration 1; add migrations to the slice and never edit a shipped one.
 - `internal/vault`: vault path, layout and `config.toml`.

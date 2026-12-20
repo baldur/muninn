@@ -23,9 +23,12 @@ var schemaV3 string
 //go:embed schema4.sql
 var schemaV4 string
 
+//go:embed schema5.sql
+var schemaV5 string
+
 // migrations[i] takes the database from user_version i to i+1.
 // Never edit a shipped migration: add a new one.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
 
 type Ledger struct {
 	DB *sql.DB

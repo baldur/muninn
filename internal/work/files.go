@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/baldur/muninn/internal/adapters"
 	"github.com/baldur/muninn/internal/vault"
 )
 
@@ -23,11 +24,13 @@ import (
 //	document with a text layer     → document-classify (text model)
 //	document without one (scanned) → document-scan (vision model, first page as an image; needs pdftoppm for PDFs)
 //	image                          → image-describe (fast vision model)
+//	records (a slice of a data file) → records-describe (text model)
 func planFiles(ctx context.Context, tx *sql.Tx, st *PlanStats, dry bool) error {
 	rows, err := tx.QueryContext(ctx, `SELECT i.id, i.kind, length(i.body), coalesce(json_extract(i.meta, '$.needs_ocr'), 0),
 		coalesce(json_extract(i.meta, '$.format'), '') FROM items i
-		WHERE i.kind IN ('document', 'image')
-		  AND NOT EXISTS (SELECT 1 FROM work_units u WHERE u.unit_key IN ('doc:' || i.id, 'scan:' || i.id, 'img:' || i.id))`)
+		WHERE i.kind IN ('document', 'image', 'records')
+		  AND coalesce(json_extract(i.meta, '$.empty'), 0) = 0
+		  AND NOT EXISTS (SELECT 1 FROM work_units u WHERE u.unit_key IN ('doc:' || i.id, 'scan:' || i.id, 'img:' || i.id, 'rec:' || i.id))`)
 	if err != nil {
 		return err
 	}
@@ -53,6 +56,8 @@ func planFiles(ctx context.Context, tx *sql.Tx, st *PlanStats, dry bool) error {
 		switch {
 		case c.kind == "image":
 			key, recipe = fmt.Sprintf("img:%d", c.id), "image-describe"
+		case c.kind == "records":
+			key, recipe = fmt.Sprintf("rec:%d", c.id), "records-describe"
 		case !c.needsOCR:
 			key, recipe = fmt.Sprintf("doc:%d", c.id), "document-classify"
 		case c.format == "pdf" && errPdftoppm != nil:
@@ -85,9 +90,11 @@ func (t *Ticker) renderFile(ctx context.Context, u pendingUnit, budget int) (str
 	if len(u.ItemIDs) != 1 {
 		return "", nil, fmt.Errorf("unit %d: want one item", u.ID)
 	}
-	var title, body, rawPath, format string
-	err := t.L.DB.QueryRowContext(ctx, `SELECT i.title, i.body, e.raw_path, coalesce(json_extract(i.meta, '$.format'), '')
-		FROM items i JOIN exports e ON e.id = i.export_id WHERE i.id = ?`, u.ItemIDs[0]).Scan(&title, &body, &rawPath, &format)
+	var title, body, rawPath, format, locator string
+	var part, nrec int
+	err := t.L.DB.QueryRowContext(ctx, `SELECT i.title, i.body, e.raw_path, coalesce(json_extract(i.meta, '$.format'), ''), i.locator,
+		coalesce(json_extract(i.meta, '$.part'), 0), coalesce(json_extract(i.meta, '$.records'), 0)
+		FROM items i JOIN exports e ON e.id = i.export_id WHERE i.id = ?`, u.ItemIDs[0]).Scan(&title, &body, &rawPath, &format, &locator, &part, &nrec)
 	if err != nil {
 		return "", nil, err
 	}
@@ -96,11 +103,24 @@ func (t *Ticker) renderFile(ctx context.Context, u pendingUnit, budget int) (str
 	case strings.HasPrefix(u.Key, "doc:"):
 		header := fmt.Sprintf("Document file: %s\nFormat: %s, %d characters of text\n\n", title, format, len(body))
 		return ".txt", []byte(headTail(header, body, budget)), nil
+	case strings.HasPrefix(u.Key, "rec:"):
+		header := fmt.Sprintf("Data file slice: %s\nSlice %d of the file, %d records, one per line\n\n", title, part, nrec)
+		return ".txt", []byte(headTail(header, body, budget)), nil
 	case strings.HasPrefix(u.Key, "img:"):
-		b, err := os.ReadFile(raw)
-		return strings.ToLower(filepath.Ext(raw)), b, err
+		p, done, err := adapters.Materialize(raw, locator)
+		if err != nil {
+			return "", nil, err
+		}
+		defer done()
+		b, err := os.ReadFile(p)
+		return strings.ToLower(filepath.Ext(adapters.LocatedName(raw, locator))), b, err
 	case strings.HasPrefix(u.Key, "scan:"):
-		b, err := firstPagePNG(ctx, raw)
+		p, done, err := adapters.Materialize(raw, locator)
+		if err != nil {
+			return "", nil, err
+		}
+		defer done()
+		b, err := firstPagePNG(ctx, p)
 		return ".png", b, err
 	}
 	return "", nil, fmt.Errorf("unit %d: unknown kind %q", u.ID, u.Key)
@@ -158,7 +178,7 @@ func firstPagePNG(ctx context.Context, pdf string) ([]byte, error) {
 //
 // It returns a content-free note of what it did.
 func afterCollect(ctx context.Context, tx *sql.Tx, v *vault.Vault, recipe string, unitKey string, fields map[string]any) (handed bool, err error) {
-	if recipe != "document-classify" && recipe != "document-scan" {
+	if recipe != "document-classify" && recipe != "document-scan" && recipe != "records-describe" {
 		return false, nil
 	}
 	var itemID int64
@@ -170,8 +190,15 @@ func afterCollect(ctx context.Context, tx *sql.Tx, v *vault.Vault, recipe string
 		tx.ExecContext(ctx, `UPDATE items SET ts = ?, year = ?, month = ? WHERE id = ? AND ts = ''`,
 			d.Format(time.RFC3339), d.Year(), int(d.Month()), itemID)
 	}
+	if d, err := time.Parse("2006-01-02", str("date_end")); err == nil && d.Year() > 1900 && d.Before(time.Now().AddDate(1, 0, 0)) {
+		tx.ExecContext(ctx, `UPDATE items SET ts_end = ? WHERE id = ? AND ts_end = '' AND ts <= ?`,
+			d.Format(time.RFC3339), itemID, d.Format(time.RFC3339))
+	}
 	if s := str("sensitivity"); s != "" && s != "none" {
 		tx.ExecContext(ctx, `UPDATE items SET sensitivity = ? WHERE id = ? AND sensitivity = ''`, s, itemID)
+	}
+	if recipe == "records-describe" {
+		return false, nil // data files are never handed to fin
 	}
 	switch str("doc_type") {
 	case "statement", "payslip", "receipt", "invoice", "bill", "tax":
@@ -217,20 +244,26 @@ func handOffToFin(ctx context.Context, tx *sql.Tx, v *vault.Vault, itemID int64)
 	if n > 0 {
 		return false, nil
 	}
-	var rawPath, sha string
-	if err := tx.QueryRowContext(ctx, `SELECT e.raw_path, e.sha256 FROM items i JOIN exports e ON e.id = i.export_id WHERE i.id = ?`,
-		itemID).Scan(&rawPath, &sha); err != nil {
+	var rawPath, sha, locator string
+	if err := tx.QueryRowContext(ctx, `SELECT e.raw_path, e.sha256, i.locator FROM items i JOIN exports e ON e.id = i.export_id WHERE i.id = ?`,
+		itemID).Scan(&rawPath, &sha, &locator); err != nil {
 		return false, err
 	}
-	src, _ := v.RawFile(rawPath)
-	dst := filepath.Join(inbox, filepath.Base(src))
+	raw, _ := v.RawFile(rawPath)
+	src, done, err := adapters.Materialize(raw, locator) // the document itself, also when it sits inside a zip
+	if err != nil {
+		return false, err
+	}
+	defer done()
+	name := adapters.LocatedName(raw, locator)
+	dst := filepath.Join(inbox, name)
 	if _, err := os.Stat(dst); err == nil {
-		dst = filepath.Join(inbox, sha[:8]+"-"+filepath.Base(src))
+		dst = filepath.Join(inbox, sha[:8]+"-"+name)
 	}
 	if err := copyFile(src, dst); err != nil {
 		return false, err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO handoffs(item_id, target, path, at) VALUES (?, 'fin', ?, ?)`, itemID, dst, time.Now().Format(time.RFC3339))
+	_, err = tx.ExecContext(ctx, `INSERT INTO handoffs(item_id, target, path, at) VALUES (?, 'fin', ?, ?)`, itemID, dst, time.Now().Format(time.RFC3339))
 	return err == nil, err
 }
 

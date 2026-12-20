@@ -413,6 +413,13 @@ func Extract(ctx context.Context, v *vault.Vault, l *ledger.Ledger, a adapters.A
 			if it.Meta == nil {
 				meta = []byte("{}")
 			}
+			// Placeholder dates (1970-01-01 and the like) mean "no date".
+			if !it.Time.IsZero() && !adapters.PlausibleTime(it.Time) {
+				it.Time = time.Time{}
+			}
+			if !it.TimeEnd.IsZero() && !adapters.PlausibleTime(it.TimeEnd) {
+				it.TimeEnd = time.Time{}
+			}
 			var year, month any
 			ts, tsEnd := "", ""
 			if !it.Time.IsZero() {

@@ -80,3 +80,25 @@ If the new items deserve model work (summaries, labels), add a recipe in
 `internal/work/recipes.go` and a planning rule. `planFiles` in `files.go`
 is the simplest example: one item per unit, routed by what triage
 measured.
+
+## Dates: what counts as one
+
+Set `Item.Time` only from what the export itself says. For photos and
+videos, `MediaMeta` in `media.go` reads EXIF (JPEG, HEIC, TIFF, PNG, WebP)
+and `ffprobe` output, falling back to a date in the file name, and records
+where the date came from in `meta.date_source`. Ingest drops placeholder
+dates software writes when it has none (`PlausibleTime`: the Unix,
+QuickTime, Windows and FAT epochs, or more than a year ahead), so those
+items count as undated instead of piling up in 1970.
+
+## When not to write a reader
+
+Most sources don't need one. Any zip no reader claims is unpacked
+(`archive.go`), and each file inside goes through the same code as a loose
+file: documents and web pages to text, photos and videos to their metadata,
+data files (JSON, JSON Lines, CSV, TSV) cut into slices of whole records
+that fit a local model (`records.go`), which the `records-describe` recipe
+reads and dates. Write a dedicated reader only when a source is big and
+regular enough that code beats a model on speed or accuracy (millions of
+emails, location history), or when the files are binary (Garmin `.fit`,
+kept as `file` items until something reads them).

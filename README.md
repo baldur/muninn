@@ -146,9 +146,17 @@ strava           ········░▒▒▓▓▓▒▒▓▓▓▓▓▓▓  
 | Gmail mbox | Google Takeout → Mail | one item per message, with attachment names and hashes and thread keys; bulk mail kept and labelled, not dropped | real mboxrd behaviour |
 | Google Takeout | takeout.google.com; drop the zips, or move the unpacked folder into the inbox (it is moved, not copied) | Gmail, Chrome history, YouTube watch/search history, My Activity, Location History (Semantic), Calendar, Photos metadata | published formats; localised folder names handled |
 | Strava | Settings → My Account → Download | activities | published format |
-| Documents | drop PDFs, Word files, text, images | document and image items with their text extracted | – |
+| Documents | drop PDFs, Word (.docx; .doc/.rtf/.odt via macOS `textutil`), text, web pages (.html), XML/GPX/TCX/KML/ICS/VCF | document items with their text extracted; a local model says what each one is | – |
+| Data files | drop JSON, JSON Lines, CSV or TSV from any service | a small file is a document; a big one is cut into slices of whole records that fit a local model (the header repeated for CSV, a long record cut into parts), and `records-describe` works out what they are (chats, activities, sleep, purchases...) and dates them. No reader per service | – |
+| Any other zip | drop it as it is (a folder of papers, a photo download, a service's export) | unpacked during ingest, zips inside zips too: every file in it is read as if dropped loose (the same file zipped or loose is one item). Pages files give their first-page preview. Files nothing reads (e.g. Garmin `.fit`) are kept and counted as `file` items | – |
+| Photos and videos | drop them in (jpg, heic, png, mp4, mov, mts, ...) | image and video items dated and placed from the file's own metadata (EXIF; `ffprobe` for videos, from ffmpeg), or a date in the file name; placeholder dates like 1970-01-01 count as undated | EXIF and QuickTime specs |
 | my_google_life summaries | the pilot this grew from | model-made summaries attached to their emails | the pilot's code |
 | anything else | – | kept safely in `raw/` until a reader exists; `muninn reprocess` reads it later | – |
+
+There is deliberately no reader for every service. A dedicated reader is
+worth writing when a source is big and regular (Gmail, Takeout), where code
+is faster and surer than a model; everything else goes to the models in
+pieces they can read.
 
 "Published format" means a reader was written from documentation and
 commonly observed examples, not tested against your real export. If a
@@ -174,6 +182,7 @@ right:
    - `email-conversation`, or `email-long` for threads that must be condensed: a summary with category, importance (1–5), life event, people, key facts, open loops
    - `email-bulk` (automated mail only): receipt, statement, booking...; whether it's financial; the amount
    - `document-classify` (text documents) and `document-scan` (scans, read by a vision model): document type, date, issuer, amount, sensitivity
+   - `records-describe` (slices of data files from any service): what they are, service, date range, title, people, places, summary, sensitivity
    - `image-describe`: scene, caption, visible text, number of people
 3. **Package (code).** Each unit is rendered as one self-contained file that fits the model's per-item limit:
    - Quoted replies are stripped.
@@ -344,7 +353,7 @@ See [docs/adapters.md](docs/adapters.md). In short:
 - Search: SQLite FTS5 for words, sqlite-vec for meaning (binary-quantised coarse pass, then rerank), time filters, and results merged with reciprocal rank fusion. Embeddings will run under a MachineFriends lease.
 - People registry: one person across addresses, numbers and handles. Life chapters found as dense stretches of time.
 - `muninn ask` and memoir drafts where every sentence cites its items. These print content, so they're kept apart from the content-free commands.
-- More readers: Facebook/Instagram, Apple, WhatsApp, Spotify, Amazon, LinkedIn, Garmin; photo libraries and S3 buckets indexed in place.
+- Readers only where the models fall short: binary formats (Garmin `.fit`), and very large regular exports where code beats a model; photo libraries and S3 buckets indexed in place.
 
 [docs/design.md](docs/design.md) has the details.
 

@@ -1,8 +1,11 @@
 package work
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,5 +111,69 @@ func TestHeadTail(t *testing.T) {
 	out := headTail("H\n", body, 2000)
 	if len(out) > 2000 || !strings.Contains(out, "START") || !strings.HasSuffix(out, "END") || !strings.Contains(out, "left out") {
 		t.Errorf("len %d", len(out))
+	}
+}
+
+// A zip nobody has a reader for: its files are read one by one, data files
+// are sliced for records-describe, images inside the zip still reach the
+// vision model as images, and a slice's dates come back onto its item.
+func TestZipFlow(t *testing.T) {
+	e := newEnv(t)
+	var chats []string
+	for i := 0; i < 120; i++ {
+		chats = append(chats, fmt.Sprintf(`{"uuid":"c%d","name":"Invented chat %d","messages":[{"text":"invented question about bread %d"}]}`, i, i, i))
+	}
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	for _, f := range [][2]string{
+		{"export/letter.txt", "Example Bank\nStatement for March 2020\nInvented account summary for Test Owner."},
+		{"export/media/photo.jpg", "\xff\xd8\xff invented jpeg"},
+		{"export/conversations.json", "[" + strings.Join(chats, ",") + "]"},
+	} {
+		fw, _ := w.Create(f[0])
+		fw.Write([]byte(f[1]))
+	}
+	w.Close()
+	os.WriteFile(filepath.Join(e.v.Inbox(), "some-service-export.zip"), b.Bytes(), 0o600)
+	res, err := ingest.Ingest(context.Background(), e.v, e.l, ingest.Options{})
+	if err != nil || len(res) != 1 || res[0].Adapter != "archive" || res[0].Status != "ingested" {
+		t.Fatalf("ingest: %+v %v", res, err)
+	}
+	st, err := Plan(context.Background(), e.l, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ByRecipe["document-classify"] != 1 || st.ByRecipe["image-describe"] != 1 || st.ByRecipe["records-describe"] < 2 {
+		t.Fatalf("plan: %+v", st.ByRecipe)
+	}
+
+	tk := &Ticker{V: e.v, L: e.l}
+	ctx := context.Background()
+	unit := func(prefix string) pendingUnit {
+		var u pendingUnit
+		var ids string
+		e.l.DB.QueryRow(`SELECT id, unit_key, recipe, item_ids FROM work_units WHERE unit_key LIKE ? ORDER BY id LIMIT 1`, prefix+"%").
+			Scan(&u.ID, &u.Key, &u.Recipe, &ids)
+		json.Unmarshal([]byte(ids), &u.ItemIDs)
+		return u
+	}
+	ext, body, err := tk.render(ctx, unit("img:"), DefaultBudget)
+	if err != nil || ext != ".jpg" || string(body) != "\xff\xd8\xff invented jpeg" {
+		t.Fatalf("image from zip: %q %q %v", ext, body, err)
+	}
+	rec := unit("rec:")
+	ext, body, err = tk.render(ctx, rec, DefaultBudget)
+	if err != nil || ext != ".txt" || !strings.HasPrefix(string(body), "Data file slice: conversations.json (part 1)") ||
+		!strings.Contains(string(body), `"uuid":"c0"`) || len(body) > DefaultBudget {
+		t.Fatalf("records slice: %v %.120q", err, body)
+	}
+
+	tx, _ := e.l.DB.Begin()
+	afterCollect(ctx, tx, e.v, "records-describe", rec.Key, map[string]any{"what": "conversation", "date": "2024-05-02", "date_end": "2024-06-30"})
+	tx.Commit()
+	var ts, tsEnd string
+	e.l.DB.QueryRow(`SELECT ts, ts_end FROM items WHERE id = ?`, rec.ItemIDs[0]).Scan(&ts, &tsEnd)
+	if !strings.HasPrefix(ts, "2024-05-02") || !strings.HasPrefix(tsEnd, "2024-06-30") {
+		t.Errorf("slice dates: %q %q", ts, tsEnd)
 	}
 }

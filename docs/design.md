@@ -93,6 +93,7 @@ items ─► triage ─► route ─► package ─► MachineFriends data task 
 
 Recipes to add as readers arrive:
 - `document-classify` (text; extracted PDF/scan text): doc_type enum, date, parties, amounts, finance yes/no. Finance documents are handed to fin.
+- `records-describe` (text; a slice of a JSON/CSV data file of under 6,000 characters, whole records): what the records are, service, date and date_end (written back to the item when it had none), title, people, places, summary. Generic on purpose: unknown exports need no reader, only slicing (`internal/adapters/records.go`). Zips no reader claims are unpacked by `archive.go`; items inside keep a `zip:path[!/inner]` locator that `adapters.Materialize` opens again for rendering and the fin handoff.
 - `photo-day` (vision, fast model): the day's photos as a whole-input task, giving scene, caption, place hints and an event label.
 - Photo descriptions could reuse what an existing MachineFriends photo chore (e.g. an S3 vault chore) already produced.
 - `activity-week` (text over structured data): a weekly digest of Strava/location data for the timeline.
