@@ -1,0 +1,443 @@
+package work
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/baldur/muninn/internal/ledger"
+	"github.com/baldur/muninn/internal/vault"
+)
+
+// MaxAttempts: a unit that fails this many times is parked for the person.
+const MaxAttempts = 3
+
+// Report is what a tick tells MachineFriends ($MF_REPORT) and the terminal.
+// Content-free by construction: counts, ids and recipe names.
+type Report struct {
+	Verdict    string  `json:"verdict"`
+	Confidence float64 `json:"confidence"`
+	Summary    string  `json:"summary"`
+	Remaining  int     `json:"remaining"`
+	Done       int     `json:"done"`
+	Unit       string  `json:"unit"`
+	Next       string  `json:"next,omitempty"`
+	Progress   *bool   `json:"progress,omitempty"`
+}
+
+type Ticker struct {
+	V      *vault.Vault
+	L      *ledger.Ledger
+	MF     MF
+	Models map[string]string // recipe → model name override (from config)
+	Now    func() time.Time
+}
+
+// ManifestOK checks that the vault is a MachineFriends project that never
+// uses the cloud. Without it muninn refuses to submit anything.
+func ManifestOK(v *vault.Vault) error {
+	b, err := os.ReadFile(v.Path(".machinefriends.json"))
+	if err != nil {
+		return errors.New("vault has no .machinefriends.json: run `muninn work install`")
+	}
+	var m struct {
+		Cloud string `json:"cloud"`
+	}
+	if json.Unmarshal(b, &m) != nil || m.Cloud != "never" {
+		return errors.New(`vault .machinefriends.json must say "cloud": "never"`)
+	}
+	return nil
+}
+
+// Tick does one step: collect a finished batch, plan if new items arrived,
+// submit the next batch. It never waits for a batch to finish.
+func (t *Ticker) Tick(ctx context.Context) (Report, error) {
+	no := false
+	if err := ManifestOK(t.V); err != nil {
+		return Report{Verdict: "rejected", Summary: err.Error(), Progress: &no}, err
+	}
+	caps, err := t.MF.Capabilities(ctx)
+	if err == nil {
+		err = CheckCaps(caps)
+	}
+	if err != nil {
+		return Report{Verdict: "uncertain", Confidence: 0.3, Summary: err.Error(), Progress: &no}, err
+	}
+
+	var notes []string
+	// 1. Collect.
+	var batchID int64
+	var taskID string
+	err = t.L.DB.QueryRowContext(ctx, `SELECT id, task_id FROM work_batches WHERE state = 'submitted' ORDER BY id LIMIT 1`).Scan(&batchID, &taskID)
+	switch {
+	case err == nil:
+		task, err := t.MF.Show(ctx, taskID)
+		if err != nil {
+			return t.report("uncertain", "could not read batch "+taskID+": "+err.Error(), "", false), err
+		}
+		if !task.Terminal() {
+			return t.report("accepted", fmt.Sprintf("batch %d (%s) is %s", batchID, taskID, task.State), taskID, true), nil
+		}
+		ok, redo, err := t.collect(ctx, batchID, task)
+		if err != nil {
+			return t.report("uncertain", "collecting batch "+taskID+": "+err.Error(), "", false), err
+		}
+		notes = append(notes, fmt.Sprintf("batch %d %s: %d done, %d to redo", batchID, verdictOr(task), ok, redo))
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return Report{}, err
+	}
+
+	// 2. Plan new items.
+	if need, err := NeedsPlan(ctx, t.L); err != nil {
+		return Report{}, err
+	} else if need {
+		budget := DefaultBudget
+		if caps.Limits.MaxItemChars > 0 {
+			budget = caps.Limits.MaxItemChars - 400
+		}
+		st, err := Plan(ctx, t.L, PlanOptions{OwnerEmails: t.V.Config.OwnerEmails, Budget: budget})
+		if err != nil {
+			return Report{}, err
+		}
+		notes = append(notes, fmt.Sprintf("planned %d new and %d grown units", st.New, st.Updated))
+	}
+
+	// 3. Submit the next batch.
+	next, summary, err := t.submitNext(ctx, caps)
+	if err != nil {
+		notes = append(notes, err.Error())
+		return t.report("uncertain", strings.Join(notes, "; "), "", false), err
+	}
+	if summary != "" {
+		notes = append(notes, summary)
+	}
+	if len(notes) == 0 {
+		notes = append(notes, "nothing to do")
+	}
+	return t.report("accepted", strings.Join(notes, "; "), next, next != "" || len(notes) > 1), nil
+}
+
+func verdictOr(t *Task) string {
+	if t.Verdict != "" {
+		return t.Verdict
+	}
+	return t.State
+}
+
+func (t *Ticker) report(verdict, summary, next string, progress bool) Report {
+	r := Report{Verdict: verdict, Confidence: 0.9, Summary: summary, Unit: "work units", Next: next}
+	if verdict != "accepted" {
+		r.Confidence = 0.4
+	}
+	if !progress {
+		f := false
+		r.Progress = &f
+	}
+	t.L.DB.QueryRow(`SELECT count(*) FROM work_units WHERE state IN ('pending', 'submitted')`).Scan(&r.Remaining)
+	t.L.DB.QueryRow(`SELECT count(*) FROM work_units WHERE state = 'done'`).Scan(&r.Done)
+	return r
+}
+
+type pendingUnit struct {
+	ID       int64
+	Key      string
+	Recipe   string
+	ItemIDs  []int64
+	Attempts int
+}
+
+// submitNext picks the highest-priority pending unit, gathers a batch of
+// units like it (same recipe; first attempts and retries kept apart, since
+// retries get a stricter check), packages and submits them.
+func (t *Ticker) submitNext(ctx context.Context, caps *Caps) (taskID, summary string, err error) {
+	var recipeName string
+	var retry bool
+	err = t.L.DB.QueryRowContext(ctx, `SELECT recipe, attempts > 0 FROM work_units WHERE state = 'pending'
+		ORDER BY priority DESC, id LIMIT 1`).Scan(&recipeName, &retry)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	r, ok := Recipes[recipeName]
+	if !ok {
+		return "", "", fmt.Errorf("unknown recipe %q", recipeName)
+	}
+	model, err := PickModel(caps, r, t.Models[r.Name])
+	if err != nil {
+		return "", "", err
+	}
+	budget := DefaultBudget
+	if caps.Limits.MaxItemChars > 0 {
+		budget = caps.Limits.MaxItemChars - 400
+	}
+	rigor := r.Rigor
+	size := r.BatchSize
+	cond := "attempts = 0"
+	if retry {
+		rigor, size, cond = "thorough", max(r.BatchSize/3, 1), "attempts > 0"
+	}
+	rows, err := t.L.DB.QueryContext(ctx, `SELECT id, unit_key, item_ids, attempts FROM work_units
+		WHERE state = 'pending' AND recipe = ? AND `+cond+` ORDER BY priority DESC, id LIMIT ?`, recipeName, size)
+	if err != nil {
+		return "", "", err
+	}
+	var units []pendingUnit
+	for rows.Next() {
+		var u pendingUnit
+		var ids string
+		rows.Scan(&u.ID, &u.Key, &ids, &u.Attempts)
+		json.Unmarshal([]byte(ids), &u.ItemIDs)
+		u.Recipe = recipeName
+		units = append(units, u)
+	}
+	rows.Close()
+
+	now := t.now()
+	res, err := t.L.DB.ExecContext(ctx, `INSERT INTO work_batches(recipe, model, rigor, n_units, dir, submitted_at, state)
+		VALUES (?, ?, ?, ?, '', ?, 'submitted')`, recipeName, model.Name, rigor, len(units), now.Format(time.RFC3339))
+	if err != nil {
+		return "", "", err
+	}
+	batchID, _ := res.LastInsertId()
+	relDir := filepath.Join("work", "batches", fmt.Sprintf("%06d", batchID))
+	dir := t.V.Path(relDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", err
+	}
+	for _, u := range units {
+		text, err := t.renderUnit(ctx, u, budget)
+		if err != nil {
+			return "", "", err
+		}
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("u%d.txt", u.ID)), []byte(text), 0o600); err != nil {
+			return "", "", err
+		}
+	}
+	title := fmt.Sprintf("muninn %s ×%d (batch %d)", r.PromptVersion(), len(units), batchID)
+	if retry {
+		title += " retry"
+	}
+	taskID, err = t.MF.Submit(ctx, SubmitRequest{
+		Project: t.V.Root, InputDir: dir, Schema: r.SchemaJSON(), Rigor: rigor,
+		Model: model.Name, Title: title, Goal: r.Goal, Priority: 0,
+	})
+	if err != nil {
+		t.L.DB.ExecContext(ctx, `UPDATE work_batches SET state = 'failed', finished_at = ? WHERE id = ?`, now.Format(time.RFC3339), batchID)
+		os.RemoveAll(dir)
+		return "", "", err
+	}
+	tx, err := t.L.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback()
+	tx.ExecContext(ctx, `UPDATE work_batches SET task_id = ?, dir = ? WHERE id = ?`, taskID, relDir, batchID)
+	for _, u := range units {
+		tx.ExecContext(ctx, `UPDATE work_units SET state = 'submitted', batch_id = ?, updated_at = ? WHERE id = ?`, batchID, now.Format(time.RFC3339), u.ID)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", err
+	}
+	return taskID, fmt.Sprintf("submitted batch %d: %d %s units to %s (%s)", batchID, len(units), recipeName, model.Name, rigor), nil
+}
+
+// renderUnit writes the self-contained text a model sees for one unit.
+func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (string, error) {
+	if len(u.ItemIDs) == 0 {
+		return "", fmt.Errorf("unit %d has no items", u.ID)
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(u.ItemIDs)), ",")
+	args := make([]any, len(u.ItemIDs))
+	for i, id := range u.ItemIDs {
+		args[i] = id
+	}
+	rows, err := t.L.DB.QueryContext(ctx, `SELECT title, ts, coalesce(json_extract(meta, '$.from'), ''), people, body,
+		coalesce(json_extract(meta, '$.attachments'), '[]') FROM items WHERE id IN (`+ph+`) ORDER BY ts, id`, args...)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var msgs []renderedMessage
+	people := map[string]bool{}
+	var plist []string
+	var first, last, subject string
+	for rows.Next() {
+		var title, ts, from, ppl, body, atts string
+		if err := rows.Scan(&title, &ts, &from, &ppl, &body, &atts); err != nil {
+			return "", err
+		}
+		date := ts
+		if len(date) >= 16 {
+			date = strings.Replace(date[:16], "T", " ", 1)
+		}
+		if first == "" {
+			first, subject = date, title
+		}
+		last = date
+		var al []struct {
+			Name string `json:"name"`
+		}
+		json.Unmarshal([]byte(atts), &al)
+		m := renderedMessage{Date: date, From: from, Body: StripQuotes(body)}
+		for _, a := range al {
+			m.Attachments = append(m.Attachments, a.Name)
+		}
+		if title != subject {
+			m.Subject = title
+		}
+		for _, p := range peopleList(ppl) {
+			if !people[p] && len(plist) < 15 {
+				people[p] = true
+				plist = append(plist, p)
+			}
+		}
+		msgs = append(msgs, m)
+	}
+	var h strings.Builder
+	fmt.Fprintf(&h, "Email thread: %s\n", subject)
+	if i := strings.Index(u.Key, "#"); i >= 0 {
+		fmt.Fprintf(&h, "Part: only the messages from %s of a longer thread\n", u.Key[i+1:])
+	}
+	fmt.Fprintf(&h, "Dates: %s to %s\nMessages: %d\nPeople: %s\n", first, last, len(msgs), strings.Join(plist, "; "))
+	if len(t.V.Config.OwnerEmails) > 0 {
+		fmt.Fprintf(&h, "The user's own addresses: %s\n", strings.Join(t.V.Config.OwnerEmails, ", "))
+	}
+	h.WriteString("\n")
+	text, _ := packThread(h.String(), msgs, budget)
+	return text, rows.Err()
+}
+
+// collect reads a finished batch. Items MachineFriends judged ok (or, in
+// an accepted batch, didn't sample) become derivations; the rest go back
+// to pending with one more attempt, and are parked after MaxAttempts.
+func (t *Ticker) collect(ctx context.Context, batchID int64, task *Task) (ok, redo int, err error) {
+	var recipeName, relDir string
+	if err := t.L.DB.QueryRowContext(ctx, `SELECT recipe, dir FROM work_batches WHERE id = ?`, batchID).Scan(&recipeName, &relDir); err != nil {
+		return 0, 0, err
+	}
+	r := Recipes[recipeName]
+	results := map[int64]map[string]string{}
+	for _, a := range task.Artifacts {
+		if strings.HasSuffix(a, "results.jsonl") {
+			results, err = readResults(a)
+			if err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+	rows, err := t.L.DB.QueryContext(ctx, `SELECT id, unit_key FROM work_units WHERE batch_id = ? AND state = 'submitted'`, batchID)
+	if err != nil {
+		return 0, 0, err
+	}
+	type unit struct {
+		id  int64
+		key string
+	}
+	var units []unit
+	for rows.Next() {
+		var u unit
+		rows.Scan(&u.id, &u.key)
+		units = append(units, u)
+	}
+	rows.Close()
+
+	now := t.now().Format(time.RFC3339)
+	tx, err := t.L.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	for _, u := range units {
+		row, has := results[u.id]
+		good := has && row["_error"] == "" &&
+			(row["_check"] == "ok" || (row["_check"] == "" && task.Verdict == "accepted"))
+		if good {
+			model := row["_model"]
+			fields := map[string]any{}
+			for k, v := range row {
+				if k != "item" && !strings.HasPrefix(k, "_") {
+					fields[k] = v
+				}
+			}
+			fields["_mf_task"] = task.ID
+			fields["_check"] = row["_check"]
+			content, _ := json.Marshal(fields)
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO derivations(target_key, kind, model, prompt_version, content, confidence, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`, u.key, r.Kind, model, r.PromptVersion(), string(content), task.Confidence, now); err != nil {
+				return ok, redo, err
+			}
+			tx.ExecContext(ctx, `UPDATE work_units SET state = 'done', updated_at = ? WHERE id = ?`, now, u.id)
+			ok++
+			continue
+		}
+		redo++
+		tx.ExecContext(ctx, `UPDATE work_units SET attempts = attempts + 1,
+			state = CASE WHEN attempts + 1 >= ? THEN 'parked' ELSE 'pending' END, batch_id = NULL, updated_at = ? WHERE id = ?`,
+			MaxAttempts, now, u.id)
+	}
+	tx.ExecContext(ctx, `UPDATE work_batches SET state = 'collected', finished_at = ?, verdict = ?, confidence = ?, n_ok = ?, n_redo = ? WHERE id = ?`,
+		now, verdictOr(task), task.Confidence, ok, redo, batchID)
+	if err := tx.Commit(); err != nil {
+		return ok, redo, err
+	}
+	if relDir != "" {
+		os.RemoveAll(t.V.Path(relDir)) // MachineFriends keeps its own copy of the inputs
+	}
+	return ok, redo, nil
+}
+
+func readResults(path string) (map[int64]map[string]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	out := map[int64]map[string]string{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 16<<20)
+	for sc.Scan() {
+		var raw map[string]any
+		if json.Unmarshal(sc.Bytes(), &raw) != nil {
+			continue
+		}
+		row := map[string]string{}
+		for k, v := range raw {
+			switch x := v.(type) {
+			case string:
+				row[k] = x
+			default:
+				b, _ := json.Marshal(x)
+				row[k] = string(b)
+			}
+		}
+		base := strings.TrimSuffix(filepath.Base(row["item"]), filepath.Ext(row["item"]))
+		id, err := strconv.ParseInt(strings.TrimPrefix(base, "u"), 10, 64)
+		if err != nil || !strings.HasPrefix(base, "u") {
+			continue
+		}
+		// MachineFriends writes "ok" or "wrong: why"; keep just the label.
+		if c := row["_check"]; strings.HasPrefix(c, "wrong") {
+			row["_check"] = "wrong"
+		}
+		out[id] = row
+	}
+	return out, sc.Err()
+}
+
+func (t *Ticker) now() time.Time {
+	if t.Now != nil {
+		return t.Now()
+	}
+	return time.Now()
+}

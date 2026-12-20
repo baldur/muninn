@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(~/muninn-vault/**)",
+      "Edit(~/muninn-vault/**)",
+      "Write(~/muninn-vault/**)",
+      "Read(~/finance/**)",
+      "Edit(~/finance/**)",
+      "Write(~/finance/**)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-vault.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

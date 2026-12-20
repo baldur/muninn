@@ -1,0 +1,21 @@
+/bin/
+
+# Never commit archive data, even by accident.
+*.mbox
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.jsonl
+*.npz
+/inbox/
+/raw/
+/vault/
+muninn-vault/
+config.toml
+
+# Personal Claude settings and guard patterns
+.claude/settings.local.json
+.claude/private-patterns.txt
+
+.DS_Store

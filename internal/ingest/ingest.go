@@ -1,0 +1,356 @@
+// Package ingest moves files from the inbox into the vault and the ledger.
+//
+// Every message it returns is content-free (counts, hashes, ids, provider
+// names): file contents never reach the terminal. Detailed errors, which may
+// quote content, go to <vault>/logs/.
+package ingest
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/baldur/muninn/internal/adapters"
+	"github.com/baldur/muninn/internal/ledger"
+	"github.com/baldur/muninn/internal/vault"
+)
+
+type InboxFile struct {
+	Path      string // absolute
+	Rel       string // relative to the inbox
+	Size      int64
+	SHA256    string
+	Adapter   string
+	Provider  string
+	Duplicate bool // already in the ledger
+}
+
+// ListInbox scans the inbox. Hashes are cached by (path, size, mtime).
+func ListInbox(v *vault.Vault, l *ledger.Ledger) ([]InboxFile, error) {
+	var out []InboxFile
+	err := filepath.WalkDir(v.Inbox(), func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(d.Name(), ".") {
+			if d.IsDir() && p != v.Inbox() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(v.Inbox(), p)
+		sum, err := cachedHash(l, p, info)
+		if err != nil {
+			return err
+		}
+		f := InboxFile{Path: p, Rel: rel, Size: info.Size(), SHA256: sum}
+		var n int
+		if err := l.DB.QueryRow("SELECT count(*) FROM exports WHERE sha256 = ?", sum).Scan(&n); err != nil {
+			return err
+		}
+		f.Duplicate = n > 0
+		if a, err := adapters.Detect(p); err == nil {
+			f.Adapter, f.Provider = a.Name(), a.Provider()
+		}
+		out = append(out, f)
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Rel < out[j].Rel })
+	return out, err
+}
+
+func cachedHash(l *ledger.Ledger, path string, info fs.FileInfo) (string, error) {
+	var sum string
+	err := l.DB.QueryRow("SELECT sha256 FROM inbox_hashes WHERE path = ? AND size = ? AND mtime = ?",
+		path, info.Size(), info.ModTime().UnixNano()).Scan(&sum)
+	if err == nil {
+		return sum, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	sum, err = HashFile(path)
+	if err != nil {
+		return "", err
+	}
+	_, err = l.DB.Exec("INSERT OR REPLACE INTO inbox_hashes(path, size, mtime, sha256) VALUES (?, ?, ?, ?)",
+		path, info.Size(), info.ModTime().UnixNano(), sum)
+	return sum, err
+}
+
+func HashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type Options struct {
+	PulledAt string // YYYY-MM-DD; default: the file's modification date
+	Account  string
+	Progress func(string) // content-free progress lines
+}
+
+type Result struct {
+	File        string
+	Provider    string
+	Adapter     string
+	ExportID    int64
+	Status      string // ingested | stored | duplicate | failed
+	Items       int    // new items
+	SeenItems   int    // items already in the ledger from an earlier export
+	Derivations int
+	Err         error // content-free summary; details in the log
+}
+
+// Ingest processes every file in the inbox.
+func Ingest(ctx context.Context, v *vault.Vault, l *ledger.Ledger, opt Options) ([]Result, error) {
+	files, err := ListInbox(v, l)
+	if err != nil {
+		return nil, err
+	}
+	var results []Result
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		results = append(results, ingestOne(ctx, v, l, f, opt))
+	}
+	return results, nil
+}
+
+func ingestOne(ctx context.Context, v *vault.Vault, l *ledger.Ledger, f InboxFile, opt Options) Result {
+	res := Result{File: f.Rel, Provider: f.Provider, Adapter: f.Adapter}
+	if f.Duplicate {
+		dst := filepath.Join(v.Processed(), "duplicates", time.Now().Format("2006-01-02"), f.Rel)
+		if err := moveFile(f.Path, dst); err != nil {
+			res.Status, res.Err = "failed", err
+			return res
+		}
+		res.Status = "duplicate"
+		return res
+	}
+	a, err := adapters.Detect(f.Path)
+	if err != nil {
+		res.Status, res.Err = "failed", err
+		return res
+	}
+	info, err := os.Stat(f.Path)
+	if err != nil {
+		res.Status, res.Err = "failed", err
+		return res
+	}
+	pulled := opt.PulledAt
+	if pulled == "" {
+		pulled = info.ModTime().Format("2006-01-02")
+	}
+
+	relRaw := filepath.Join("raw", a.Provider(), pulled+"-"+f.SHA256[:8], filepath.Base(f.Path))
+	if err := moveFile(f.Path, v.Path(relRaw)); err != nil {
+		res.Status, res.Err = "failed", err
+		return res
+	}
+	_, _ = l.DB.Exec("DELETE FROM inbox_hashes WHERE path = ?", f.Path)
+
+	r, err := l.DB.Exec(`INSERT INTO exports(sha256, provider, account, adapter, original_name, raw_path, size, pulled_at, ingested_at, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'extracting')`,
+		f.SHA256, a.Provider(), opt.Account, a.Name(), filepath.Base(f.Path), relRaw, f.Size, pulled, time.Now().Format(time.RFC3339))
+	if err != nil {
+		res.Status, res.Err = "failed", err
+		return res
+	}
+	res.ExportID, _ = r.LastInsertId()
+	if opt.Progress != nil {
+		opt.Progress(fmt.Sprintf("export %d: %s via %s (%s)", res.ExportID, f.Rel, a.Name(), humanSize(f.Size)))
+	}
+
+	newItems, seen, derivs, err := Extract(ctx, v, l, a, res.ExportID, a.Provider(), v.Path(relRaw), opt.Progress)
+	res.Items, res.SeenItems, res.Derivations = newItems, seen, derivs
+	status := "ingested"
+	errText := ""
+	switch {
+	case errors.Is(err, adapters.ErrNoExtractor):
+		status = "stored"
+	case err != nil:
+		status = "failed"
+		errText = logError(v, res.ExportID, err)
+		res.Err = fmt.Errorf("extraction failed; details in %s", errText)
+	}
+	res.Status = status
+	_, _ = l.DB.Exec("UPDATE exports SET status = ?, item_count = ?, deriv_count = ?, error = ? WHERE id = ?",
+		status, newItems, derivs, errText, res.ExportID)
+	// An export that arrives fulfils the oldest open request for its provider.
+	_, _ = l.DB.Exec(`UPDATE requests SET export_id = ? WHERE id = (
+		SELECT id FROM requests WHERE provider = ? AND export_id IS NULL ORDER BY requested_at LIMIT 1)`,
+		res.ExportID, a.Provider())
+	return res
+}
+
+// Extract runs an adapter over a raw file and writes its records. It is
+// also what a future `reprocess` uses on files already in raw/.
+func Extract(ctx context.Context, v *vault.Vault, l *ledger.Ledger, a adapters.Adapter, exportID int64, provider, path string, progress func(string)) (newItems, seen, derivs int, err error) {
+	tx, err := l.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer func() {
+		if tx != nil {
+			tx.Rollback()
+		}
+	}()
+	insItem, err := tx.Prepare(`INSERT OR IGNORE INTO items(export_id, provider, kind, external_id, ts, ts_end, year, month,
+		title, body, people, place, locator, thread_key, alt_key, sensitivity, meta)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	insDeriv, err := tx.Prepare(`INSERT OR IGNORE INTO derivations(export_id, target_key, kind, model, prompt_version, content, confidence, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	now := time.Now().Format(time.RFC3339)
+	batch := 0
+	commit := func() error {
+		insItem.Close()
+		insDeriv.Close()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if tx, err = l.DB.BeginTx(ctx, nil); err != nil {
+			tx = nil
+			return err
+		}
+		if insItem, err = tx.Prepare(`INSERT OR IGNORE INTO items(export_id, provider, kind, external_id, ts, ts_end, year, month,
+		title, body, people, place, locator, thread_key, alt_key, sensitivity, meta)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`); err != nil {
+			return err
+		}
+		insDeriv, err = tx.Prepare(`INSERT OR IGNORE INTO derivations(export_id, target_key, kind, model, prompt_version, content, confidence, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+		return err
+	}
+
+	err = a.Extract(ctx, path, func(rec adapters.Record) error {
+		switch {
+		case rec.Item != nil:
+			it := rec.Item
+			people, _ := json.Marshal(nonNil(it.People))
+			meta, _ := json.Marshal(it.Meta)
+			if it.Meta == nil {
+				meta = []byte("{}")
+			}
+			var year, month any
+			ts, tsEnd := "", ""
+			if !it.Time.IsZero() {
+				ts = it.Time.Format(time.RFC3339)
+				year, month = it.Time.Year(), int(it.Time.Month())
+			}
+			if !it.TimeEnd.IsZero() {
+				tsEnd = it.TimeEnd.Format(time.RFC3339)
+			}
+			r, err := insItem.Exec(exportID, provider, it.Kind, it.ExternalID, ts, tsEnd, year, month,
+				it.Title, it.Body, string(people), it.Place, it.Locator, it.ThreadKey, it.AltKey, it.Sensitivity, string(meta))
+			if err != nil {
+				return err
+			}
+			if n, _ := r.RowsAffected(); n > 0 {
+				newItems++
+			} else {
+				seen++
+			}
+		case rec.Deriv != nil:
+			d := rec.Deriv
+			r, err := insDeriv.Exec(exportID, d.TargetKey, d.Kind, d.Model, d.PromptVersion, d.Content, d.Confidence, now)
+			if err != nil {
+				return err
+			}
+			if n, _ := r.RowsAffected(); n > 0 {
+				derivs++
+			}
+		}
+		batch++
+		if batch%5000 == 0 {
+			if progress != nil {
+				progress(fmt.Sprintf("  %d records (%d new items, %d derivations)", batch, newItems, derivs))
+			}
+			return commit()
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, adapters.ErrNoExtractor) {
+		return newItems, seen, derivs, err
+	}
+	insItem.Close()
+	insDeriv.Close()
+	if cerr := tx.Commit(); cerr != nil {
+		return newItems, seen, derivs, cerr
+	}
+	tx = nil
+	return newItems, seen, derivs, err
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func moveFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	if _, err := os.Stat(dst); err == nil {
+		return fmt.Errorf("refusing to overwrite %s", dst)
+	}
+	return os.Rename(src, dst)
+}
+
+// logError writes the full error to the vault's logs and returns the log path.
+func logError(v *vault.Vault, exportID int64, err error) string {
+	p := filepath.Join(v.Logs(), fmt.Sprintf("export-%d-%s.log", exportID, time.Now().Format("20060102-150405")))
+	_ = os.MkdirAll(v.Logs(), 0o700)
+	_ = os.WriteFile(p, []byte(err.Error()+"\n"), 0o600)
+	return p
+}
+
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// HumanSize is exported for the CLI.
+func HumanSize(n int64) string { return humanSize(n) }
