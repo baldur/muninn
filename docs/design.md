@@ -32,29 +32,27 @@
 
 ## Roadmap
 
-1. ~~Ledger, inbox, ingest, sources, coverage, status~~ (done)
-2. ~~Gmail mbox, Strava, pilot summaries~~ (done)
-2b. ~~Work pipeline: triage, routing, packaging, MachineFriends batches, collection~~ (done, email recipes; see below)
-3. `muninn sniff FILE`: field names, types and counts only, for building adapters for unknown formats without showing content.
-4. Google Takeout reader: Location History, Photos sidecars, YouTube, Chrome, Calendar, Contacts, and the Mail mbox inside it.
-5. Document pipeline for anything else:
-   - Get the text with pdftotext, docx parsing, or OCR (macOS Vision or a vision model).
-   - A local model labels it from a fixed vocabulary (letter, contract, receipt, statement, payslip, medical, school, travel, id, manual, other) and pulls out the date, parties and amounts.
-   - Low-confidence documents go to a review queue for the person.
-6. fin integration:
-   - Statements, receipts and payslips are copied into fin's inbox (`fin_home/inbox`). fin stays the owner of transactions.
-   - muninn reads transactions into the timeline through fin's CLI, tagged `sensitivity=finance`.
-7. Enrichment as MachineFriends chores (`"cloud": "never"`):
-   - Thread summaries (re-summarize high-importance threads with newer models), photo captions and scene labels, and video keyframe captions.
-   - Embeddings and Whisper transcription run under `machinefriends lease`.
-8. Index:
-   - SQLite FTS5 (BM25) for keywords.
-   - sqlite-vec for meaning: int8 and binary-quantized vectors, coarse search on the 1-bit copy, then rerank on the full vectors.
+Done:
+- Ledger, inbox, ingest, sources, coverage, status, requests
+- Readers: Gmail mbox, Strava, Google Takeout (Gmail, Chrome, YouTube/My Activity, Semantic Location History, Calendar, Photos metadata), documents (PDF/docx/text/images), pilot summaries
+- `muninn sniff` and `muninn reprocess`
+- The work pipeline (below), with email, document, scan and image recipes
+- fin handoff (opt-in per vault)
+- Engines: MachineFriends, or Ollama directly
+
+Next:
+1. Index:
+   - SQLite FTS5 (BM25) for words.
+   - sqlite-vec for meaning: int8 and binary vectors, coarse search on the 1-bit copy, then rerank on the full vectors.
    - Time-range filters.
    - A people/place/event graph in plain tables.
    - Results merged with reciprocal rank fusion.
-9. People registry: one person across email addresses, phone numbers and social handles. Life chapters are found as dense clusters in time.
-10. `ask` and the memoir: chapter drafts where every claim cites its items. These commands print content, so they're kept apart from the content-free commands and denied to agents.
+   - Embeddings run under `machinefriends lease`.
+2. People registry: one person across addresses, numbers and handles, from items' `people` and owner config. Life chapters are found as dense clusters in time.
+3. `ask` and the memoir: chapter drafts where every claim cites its items. These commands print content, so they're kept apart from the content-free ones and denied to agents.
+4. More readers: Facebook/Instagram, Apple, WhatsApp, Spotify, Amazon, LinkedIn, Garmin; Takeout Contacts and Records.json.
+5. Pointer sources: photo vaults and S3 prefixes indexed in place. These could reuse descriptions an existing MachineFriends photo chore already produced.
+6. `activity-week` and `photo-day` recipes: weekly and daily digests for the timeline.
 
 ## The work pipeline (`muninn work`)
 

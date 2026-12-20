@@ -26,6 +26,7 @@ code, schemas, prompts, plans and synthetic fixtures.
 - Every CLI command's output must stay content-free: counts, dates, sizes,
   hashes, ids and provider names only. Errors that might quote content go to
   `<vault>/logs/`, never to stdout. `TestEndToEnd` checks for leaks: keep it.
+- Never run anything against the real fin home or another tool's inbox from tests or scratch vaults: scratch vaults get configs without fin_home.
 - Test data is invented (example.com addresses, fake names), in
   `internal/fixtures` or inline in tests.
 - No personal names, emails or absolute paths in committed code;
@@ -36,11 +37,12 @@ code, schemas, prompts, plans and synthetic fixtures.
 - `cmd/muninn`: entry point.
 - `internal/cli`: commands (`status`, `sources`, `inbox`, `ingest`, `coverage`, `request`, `providers`).
 - `internal/ingest`: inbox → raw/ → ledger; hashing, dedupe, extraction loop.
-- `internal/adapters`: one file per source format. `Detect(*Probe)` plus a streaming `Extract`.
+- `internal/adapters`: one file per source format (gmail, takeout, strava, documents, pilot). `Detect(*Probe)` plus a streaming `Extract`. See docs/adapters.md.
+- `internal/sniff`: structure-only description of exports. Its test checks that no values leak; keep it that way.
 - `internal/ledger`: SQLite (ncruces/go-sqlite3, pure Go). `schema.sql` is migration 1; add migrations to the slice and never edit a shipped one.
 - `internal/vault`: vault path, layout and `config.toml`.
 - `internal/catalog`: known providers, where to request data, and pull cadence.
-- `internal/work`: the work pipeline (triage → route → package → MachineFriends → collect). `recipes.go` defines goals and schemas, so bump `Version` when one changes. `mf.go` holds the MachineFriends client contract (1.x) and model picking (local models only, never cloud).
+- `internal/work`: the work pipeline (triage → route → package → MachineFriends → collect). `recipes.go` defines goals and schemas, so bump `Version` when one changes. `mf.go` holds the MachineFriends client contract (1.x) and model picking (local models only, never cloud). `ollama.go` is the direct engine behind the same interface. `files.go` handles documents and images, plus the opt-in fin handoff (never default it on).
 - `docs/design.md`: architecture and the roadmap.
 
 ## Conventions
