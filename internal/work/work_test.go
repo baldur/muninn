@@ -335,7 +335,7 @@ func TestTickCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	var derivs int
-	e.l.DB.QueryRow(`SELECT count(*) FROM derivations WHERE prompt_version = 'email-long/v1' OR prompt_version = 'email-conversation/v1'`).Scan(&derivs)
+	e.l.DB.QueryRow(`SELECT count(*) FROM derivations WHERE prompt_version = 'email-long/v2' OR prompt_version = 'email-conversation/v2'`).Scan(&derivs)
 	if derivs != 4 {
 		t.Errorf("want 4 derivations, got %d (%+v)", derivs, rep)
 	}
@@ -369,5 +369,35 @@ func TestTickCycle(t *testing.T) {
 		if strings.Contains(rep.Summary, secret) {
 			t.Errorf("report leaks %q: %s", secret, rep.Summary)
 		}
+	}
+}
+
+// The user is marked in a rendered thread and left out of its people, so
+// a model doesn't list the user as one of the people involved.
+func TestRenderMarksTheUser(t *testing.T) {
+	e := newEnv(t)
+	var ids []int64
+	for i, from := range []string{"Ada Example <ada@example.com>", "Owner Person <OWNER@example.org>"} {
+		meta, _ := json.Marshal(map[string]any{"from": from})
+		r, err := e.l.DB.Exec(`INSERT INTO items(export_id, provider, kind, external_id, ts, title, body, people, thread_key, meta)
+			VALUES (1, 'gmail', 'email', ?, ?, 'Invented subject', 'hello', ?, 't', ?)`,
+			fmt.Sprintf("r%d@example.com", i), day(2020, 1, i+1).Format(time.RFC3339),
+			`["Ada Example <ada@example.com>", "Owner Person <owner@example.org>"]`, string(meta))
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := r.LastInsertId()
+		ids = append(ids, id)
+	}
+	tk := &Ticker{V: e.v, L: e.l}
+	text, err := tk.renderUnit(context.Background(), pendingUnit{ID: 1, Key: "thread:t", Recipe: "email-conversation", ItemIDs: ids}, 4000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text, "Other people: Ada Example <ada@example.com>\n") {
+		t.Errorf("people line should list only Ada:\n%s", text)
+	}
+	if !strings.Contains(text, "the user") || strings.Contains(text, "Owner Person") {
+		t.Errorf("the user's messages should be marked, not named:\n%s", text)
 	}
 }

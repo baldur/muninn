@@ -320,6 +320,10 @@ func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (str
 	}
 	defer rows.Close()
 	var msgs []renderedMessage
+	owner := map[string]bool{}
+	for _, e := range t.V.Config.OwnerEmails {
+		owner[strings.ToLower(strings.TrimSpace(e))] = true
+	}
 	people := map[string]bool{}
 	var plist []string
 	var first, last, subject string
@@ -340,6 +344,9 @@ func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (str
 			Name string `json:"name"`
 		}
 		json.Unmarshal([]byte(atts), &al)
+		if owner[AddrOf(from)] {
+			from = "the user"
+		}
 		m := renderedMessage{Date: date, From: from, Body: StripQuotes(body)}
 		for _, a := range al {
 			m.Attachments = append(m.Attachments, a.Name)
@@ -348,6 +355,9 @@ func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (str
 			m.Subject = title
 		}
 		for _, p := range peopleList(ppl) {
+			if owner[AddrOf(p)] {
+				continue // the user is never one of "the people"
+			}
 			if !people[p] && len(plist) < 15 {
 				people[p] = true
 				plist = append(plist, p)
@@ -360,9 +370,10 @@ func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (str
 	if i := strings.Index(u.Key, "#"); i >= 0 {
 		fmt.Fprintf(&h, "Part: only the messages from %s of a longer thread\n", u.Key[i+1:])
 	}
-	fmt.Fprintf(&h, "Dates: %s to %s\nMessages: %d\nPeople: %s\n", first, last, len(msgs), strings.Join(plist, "; "))
-	if len(t.V.Config.OwnerEmails) > 0 {
-		fmt.Fprintf(&h, "The user's own addresses: %s\n", strings.Join(t.V.Config.OwnerEmails, ", "))
+	fmt.Fprintf(&h, "Dates: %s to %s\nMessages: %d\nOther people: %s\n", first, last, len(msgs), strings.Join(plist, "; "))
+	if len(owner) > 0 {
+		fmt.Fprintf(&h, "Messages from the user are marked \"From: the user\". The user's own addresses (%s) never go in people.\n",
+			strings.Join(t.V.Config.OwnerEmails, ", "))
 	}
 	h.WriteString("\n")
 	text, _ := packThread(h.String(), msgs, budget)
