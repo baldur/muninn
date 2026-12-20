@@ -16,7 +16,7 @@ while IFS= read -r f; do
   [[ "$f" == scripts/check-private.sh ]] && continue
   content=$(git show ":$f" 2>/dev/null) || continue
   emails=$(grep -Eo '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' <<<"$content" \
-    | grep -Evi '@(([a-z0-9-]+\.)*example\.(com|org|net)|anthropic\.com|users\.noreply\.github\.com)$' \
+    | grep -Evi '@(([a-z0-9-]+\.)*example\.(com|org|net)(\.[a-z]+)?|anthropic\.com|users\.noreply\.github\.com)$' \
     | grep -Ev '^(git@github\.com)$' || true)
   if [[ -n "$emails" ]]; then
     echo "check-private: email address in $f: $(head -1 <<<"$emails")"; fail=1

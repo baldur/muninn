@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"sort"
 	"text/tabwriter"
 	"time"
@@ -20,12 +21,30 @@ const workUsage = `muninn work: enrich the archive with local models through Mac
                                  triage items into units and route each to a recipe
   muninn work tick               one step: collect a finished batch, plan, submit the next
   muninn work status             units per recipe and state, recent batches
+  muninn work run [--batches N]  without MachineFriends: run batches on Ollama now, until done
   muninn work retry              put parked units back in the queue
   muninn work recipes            what each recipe asks, and which model would do it
 `
 
 // newMF is swapped in tests.
 var newMF = func() work.MF { return work.NewCLI() }
+
+// engine returns what runs the model work for this vault, and whether the
+// MachineFriends local-only manifest is required.
+func engine(e *env) (work.MF, bool, error) {
+	switch e.v.Config.Engine.Kind {
+	case "", "machinefriends":
+		return newMF(), true, nil
+	case "ollama":
+		cfg := e.v.Config.Engine
+		if cfg.TextModel == "" {
+			return nil, false, fmt.Errorf("[engine] kind = \"ollama\" needs text_model in config.toml")
+		}
+		o, err := work.NewOllama(cfg.OllamaHost, cfg.TextModel, cfg.VisionModel, e.v.Path("work", "ollama"))
+		return o, false, err
+	}
+	return nil, false, fmt.Errorf("unknown [engine] kind %q", e.v.Config.Engine.Kind)
+}
 
 func cmdWork(args []string, out io.Writer) error {
 	if len(args) == 0 {
@@ -44,6 +63,8 @@ func cmdWork(args []string, out io.Writer) error {
 		return workStatus(rest, out)
 	case "retry":
 		return workRetry(rest, out)
+	case "run":
+		return workRun(rest, out)
 	case "recipes":
 		return workRecipes(rest, out)
 	}
@@ -132,7 +153,11 @@ func workTick(args []string, out io.Writer) error {
 		return err
 	}
 	defer e.Close()
-	t := &work.Ticker{V: e.v, L: e.l, MF: newMF(), Models: e.v.Config.Models}
+	mf, needManifest, err := engine(e)
+	if err != nil {
+		return err
+	}
+	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models, RequireManifest: needManifest}
 	rep, err := t.Tick(context.Background())
 	if p := os.Getenv("MF_REPORT"); p != "" {
 		b, _ := json.Marshal(rep)
@@ -261,7 +286,18 @@ func workRecipes(args []string, out io.Writer) error {
 		overrides = e.v.Config.Models
 		e.Close()
 	}
-	caps, capsErr := newMF().Capabilities(context.Background())
+	var caps *work.Caps
+	capsErr := fmt.Errorf("no engine")
+	if e, err := open(*vp); err == nil {
+		if mf, _, err := engine(e); err == nil {
+			caps, capsErr = mf.Capabilities(context.Background())
+		} else {
+			capsErr = err
+		}
+		e.Close()
+	} else {
+		caps, capsErr = newMF().Capabilities(context.Background())
+	}
 	names := make([]string, 0, len(work.Recipes))
 	for n := range work.Recipes {
 		names = append(names, n)
@@ -288,4 +324,38 @@ func workRecipes(args []string, out io.Writer) error {
 			r.PromptVersion(), r.Needs, r.MinStrength, r.Rigor, r.BatchSize, model, fields, r.Goal)
 	}
 	return nil
+}
+
+func workRun(args []string, out io.Writer) error {
+	fs, vp := newFlags("work run")
+	batches := fs.Int("batches", 0, "stop after this many batches (0 = until the queue is empty)")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	e, err := open(*vp)
+	if err != nil {
+		return err
+	}
+	defer e.Close()
+	mf, needManifest, err := engine(e)
+	if err != nil {
+		return err
+	}
+	if needManifest {
+		return fmt.Errorf("with MachineFriends the worker runs batches when the Mac is free: `muninn work install`, then `machinefriends chore add`. " +
+			"To run now without it, set [engine] kind = \"ollama\" in config.toml")
+	}
+	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	for n := 0; ; n++ {
+		rep, err := t.Tick(ctx)
+		fmt.Fprintf(out, "%s: %s (%s left, %s done)\n", rep.Verdict, rep.Summary, num(rep.Remaining), num(rep.Done))
+		if err != nil {
+			return err
+		}
+		if rep.Next == "" || (*batches > 0 && n >= *batches) {
+			return nil
+		}
+	}
 }

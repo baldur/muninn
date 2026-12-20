@@ -51,7 +51,13 @@ func (g GmailMbox) Extract(ctx context.Context, path string, emit func(Record) e
 		return err
 	}
 	defer f.Close()
-	return splitMbox(f, func(offset int64, msg []byte) error {
+	return extractMbox(ctx, f, "", emit)
+}
+
+// extractMbox streams messages from r. locPrefix is prepended to locators
+// when the mailbox sits inside a zip ("zip:<entry>#").
+func extractMbox(ctx context.Context, r io.Reader, locPrefix string, emit func(Record) error) error {
+	return splitMbox(r, func(offset int64, msg []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -61,7 +67,8 @@ func (g GmailMbox) Extract(ctx context.Context, path string, emit func(Record) e
 			it = &Item{Kind: "email", Meta: map[string]any{"parse_error": true}}
 			it.ExternalID = "sha:" + shortHash(msg)
 		}
-		it.Locator = fmt.Sprintf("offset:%d", offset)
+		it.Provider = "gmail"
+		it.Locator = fmt.Sprintf("%soffset:%d", locPrefix, offset)
 		return emit(Record{Item: it})
 	})
 }

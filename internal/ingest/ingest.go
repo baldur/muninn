@@ -210,6 +210,67 @@ func ingestOne(ctx context.Context, v *vault.Vault, l *ledger.Ledger, f InboxFil
 	return res
 }
 
+// Reprocess runs the current readers again over exports already in raw/:
+// by default those that were only stored (no reader at the time) or failed.
+// Items already in the ledger are not duplicated.
+func Reprocess(ctx context.Context, v *vault.Vault, l *ledger.Ledger, statuses []string, progress func(string)) ([]Result, error) {
+	if len(statuses) == 0 {
+		statuses = []string{"stored", "failed", "extracting"}
+	}
+	q := "SELECT id, provider, raw_path, original_name FROM exports WHERE status IN (" +
+		strings.TrimSuffix(strings.Repeat("?,", len(statuses)), ",") + ") ORDER BY id"
+	args := make([]any, len(statuses))
+	for i, s := range statuses {
+		args[i] = s
+	}
+	rows, err := l.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	type exp struct {
+		id             int64
+		provider, path string
+		name           string
+	}
+	var exps []exp
+	for rows.Next() {
+		var e exp
+		rows.Scan(&e.id, &e.provider, &e.path, &e.name)
+		exps = append(exps, e)
+	}
+	rows.Close()
+	var results []Result
+	for _, e := range exps {
+		res := Result{File: e.name, ExportID: e.id, Provider: e.provider}
+		a, err := adapters.Detect(v.Path(e.path))
+		if err != nil {
+			res.Status, res.Err = "failed", err
+			results = append(results, res)
+			continue
+		}
+		res.Adapter = a.Name()
+		if progress != nil {
+			progress(fmt.Sprintf("export %d: %s via %s", e.id, e.name, a.Name()))
+		}
+		n, seen, d, err := Extract(ctx, v, l, a, e.id, a.Provider(), v.Path(e.path), progress)
+		res.Items, res.SeenItems, res.Derivations = n, seen, d
+		status, errText := "ingested", ""
+		switch {
+		case errors.Is(err, adapters.ErrNoExtractor):
+			status = "stored"
+		case err != nil:
+			status = "failed"
+			errText = logError(v, e.id, err)
+			res.Err = fmt.Errorf("extraction failed; details in %s", errText)
+		}
+		res.Status = status
+		l.DB.ExecContext(ctx, `UPDATE exports SET status = ?, adapter = ?, provider = ?, item_count = item_count + ?, deriv_count = deriv_count + ?, error = ? WHERE id = ?`,
+			status, a.Name(), a.Provider(), n, d, errText, e.id)
+		results = append(results, res)
+	}
+	return results, nil
+}
+
 // Extract runs an adapter over a raw file and writes its records. It is
 // also what a future `reprocess` uses on files already in raw/.
 func Extract(ctx context.Context, v *vault.Vault, l *ledger.Ledger, a adapters.Adapter, exportID int64, provider, path string, progress func(string)) (newItems, seen, derivs int, err error) {
@@ -273,7 +334,11 @@ func Extract(ctx context.Context, v *vault.Vault, l *ledger.Ledger, a adapters.A
 			if !it.TimeEnd.IsZero() {
 				tsEnd = it.TimeEnd.Format(time.RFC3339)
 			}
-			r, err := insItem.Exec(exportID, provider, it.Kind, it.ExternalID, ts, tsEnd, year, month,
+			prov := provider
+			if it.Provider != "" {
+				prov = it.Provider
+			}
+			r, err := insItem.Exec(exportID, prov, it.Kind, it.ExternalID, ts, tsEnd, year, month,
 				it.Title, it.Body, string(people), it.Place, it.Locator, it.ThreadKey, it.AltKey, it.Sensitivity, string(meta))
 			if err != nil {
 				return err

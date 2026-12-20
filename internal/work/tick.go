@@ -38,7 +38,10 @@ type Ticker struct {
 	L      *ledger.Ledger
 	MF     MF
 	Models map[string]string // recipe → model name override (from config)
-	Now    func() time.Time
+	// RequireManifest: with MachineFriends, refuse to submit unless the
+	// vault's .machinefriends.json says "cloud": "never".
+	RequireManifest bool
+	Now             func() time.Time
 }
 
 // ManifestOK checks that the vault is a MachineFriends project that never
@@ -61,8 +64,10 @@ func ManifestOK(v *vault.Vault) error {
 // submit the next batch. It never waits for a batch to finish.
 func (t *Ticker) Tick(ctx context.Context) (Report, error) {
 	no := false
-	if err := ManifestOK(t.V); err != nil {
-		return Report{Verdict: "rejected", Summary: err.Error(), Progress: &no}, err
+	if t.RequireManifest {
+		if err := ManifestOK(t.V); err != nil {
+			return Report{Verdict: "rejected", Summary: err.Error(), Progress: &no}, err
+		}
 	}
 	caps, err := t.MF.Capabilities(ctx)
 	if err == nil {
@@ -86,11 +91,15 @@ func (t *Ticker) Tick(ctx context.Context) (Report, error) {
 		if !task.Terminal() {
 			return t.report("accepted", fmt.Sprintf("batch %d (%s) is %s", batchID, taskID, task.State), taskID, true), nil
 		}
-		ok, redo, err := t.collect(ctx, batchID, task)
+		ok, redo, handed, err := t.collect(ctx, batchID, task)
 		if err != nil {
 			return t.report("uncertain", "collecting batch "+taskID+": "+err.Error(), "", false), err
 		}
-		notes = append(notes, fmt.Sprintf("batch %d %s: %d done, %d to redo", batchID, verdictOr(task), ok, redo))
+		note := fmt.Sprintf("batch %d %s: %d done, %d to redo", batchID, verdictOr(task), ok, redo)
+		if handed > 0 {
+			note += fmt.Sprintf(", %d documents handed to fin", handed)
+		}
+		notes = append(notes, note)
 	case errors.Is(err, sql.ErrNoRows):
 	default:
 		return Report{}, err
@@ -215,15 +224,30 @@ func (t *Ticker) submitNext(ctx context.Context, caps *Caps) (taskID, summary st
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", "", err
 	}
+	var skipped []int64
+	written := 0
 	for _, u := range units {
-		text, err := t.renderUnit(ctx, u, budget)
+		ext, data, err := t.render(ctx, u, budget)
 		if err != nil {
+			// One unrenderable unit (a missing raw file, a tool failing) must not stall the queue.
+			skipped = append(skipped, u.ID)
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("u%d%s", u.ID, ext)), data, 0o600); err != nil {
 			return "", "", err
 		}
-		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("u%d.txt", u.ID)), []byte(text), 0o600); err != nil {
-			return "", "", err
-		}
+		written++
 	}
+	for _, id := range skipped {
+		t.L.DB.ExecContext(ctx, `UPDATE work_units SET attempts = attempts + 1,
+			state = CASE WHEN attempts + 1 >= ? THEN 'parked' ELSE 'pending' END WHERE id = ?`, MaxAttempts, id)
+	}
+	if written == 0 {
+		os.RemoveAll(dir)
+		t.L.DB.ExecContext(ctx, `DELETE FROM work_batches WHERE id = ?`, batchID)
+		return "", fmt.Sprintf("%d units could not be packaged; they'll be retried, then parked", len(skipped)), nil
+	}
+	units = keepUnits(units, skipped)
 	title := fmt.Sprintf("muninn %s ×%d (batch %d)", r.PromptVersion(), len(units), batchID)
 	if retry {
 		title += " retry"
@@ -242,7 +266,7 @@ func (t *Ticker) submitNext(ctx context.Context, caps *Caps) (taskID, summary st
 		return "", "", err
 	}
 	defer tx.Rollback()
-	tx.ExecContext(ctx, `UPDATE work_batches SET task_id = ?, dir = ? WHERE id = ?`, taskID, relDir, batchID)
+	tx.ExecContext(ctx, `UPDATE work_batches SET task_id = ?, dir = ?, n_units = ? WHERE id = ?`, taskID, relDir, len(units), batchID)
 	for _, u := range units {
 		tx.ExecContext(ctx, `UPDATE work_units SET state = 'submitted', batch_id = ?, updated_at = ? WHERE id = ?`, batchID, now.Format(time.RFC3339), u.ID)
 	}
@@ -252,7 +276,34 @@ func (t *Ticker) submitNext(ctx context.Context, caps *Caps) (taskID, summary st
 	return taskID, fmt.Sprintf("submitted batch %d: %d %s units to %s (%s)", batchID, len(units), recipeName, model.Name, rigor), nil
 }
 
-// renderUnit writes the self-contained text a model sees for one unit.
+func keepUnits(units []pendingUnit, drop []int64) []pendingUnit {
+	if len(drop) == 0 {
+		return units
+	}
+	skip := map[int64]bool{}
+	for _, id := range drop {
+		skip[id] = true
+	}
+	var out []pendingUnit
+	for _, u := range units {
+		if !skip[u.ID] {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// render packages one unit as the file a model sees: email threads as text,
+// documents as text, images and scans as images.
+func (t *Ticker) render(ctx context.Context, u pendingUnit, budget int) (string, []byte, error) {
+	if strings.HasPrefix(u.Key, "thread:") {
+		text, err := t.renderUnit(ctx, u, budget)
+		return ".txt", []byte(text), err
+	}
+	return t.renderFile(ctx, u, budget)
+}
+
+// renderUnit writes the self-contained text a model sees for one email thread.
 func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (string, error) {
 	if len(u.ItemIDs) == 0 {
 		return "", fmt.Errorf("unit %d has no items", u.ID)
@@ -321,10 +372,10 @@ func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (str
 // collect reads a finished batch. Items MachineFriends judged ok (or, in
 // an accepted batch, didn't sample) become derivations; the rest go back
 // to pending with one more attempt, and are parked after MaxAttempts.
-func (t *Ticker) collect(ctx context.Context, batchID int64, task *Task) (ok, redo int, err error) {
+func (t *Ticker) collect(ctx context.Context, batchID int64, task *Task) (ok, redo, handed int, err error) {
 	var recipeName, relDir string
 	if err := t.L.DB.QueryRowContext(ctx, `SELECT recipe, dir FROM work_batches WHERE id = ?`, batchID).Scan(&recipeName, &relDir); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	r := Recipes[recipeName]
 	results := map[int64]map[string]string{}
@@ -332,13 +383,13 @@ func (t *Ticker) collect(ctx context.Context, batchID int64, task *Task) (ok, re
 		if strings.HasSuffix(a, "results.jsonl") {
 			results, err = readResults(a)
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 	}
 	rows, err := t.L.DB.QueryContext(ctx, `SELECT id, unit_key FROM work_units WHERE batch_id = ? AND state = 'submitted'`, batchID)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	type unit struct {
 		id  int64
@@ -355,7 +406,7 @@ func (t *Ticker) collect(ctx context.Context, batchID int64, task *Task) (ok, re
 	now := t.now().Format(time.RFC3339)
 	tx, err := t.L.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer tx.Rollback()
 	for _, u := range units {
@@ -375,7 +426,10 @@ func (t *Ticker) collect(ctx context.Context, batchID int64, task *Task) (ok, re
 			content, _ := json.Marshal(fields)
 			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO derivations(target_key, kind, model, prompt_version, content, confidence, created_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?)`, u.key, r.Kind, model, r.PromptVersion(), string(content), task.Confidence, now); err != nil {
-				return ok, redo, err
+				return ok, redo, handed, err
+			}
+			if h, err := afterCollect(ctx, tx, t.V, recipeName, u.key, fields); err == nil && h {
+				handed++
 			}
 			tx.ExecContext(ctx, `UPDATE work_units SET state = 'done', updated_at = ? WHERE id = ?`, now, u.id)
 			ok++
@@ -389,12 +443,12 @@ func (t *Ticker) collect(ctx context.Context, batchID int64, task *Task) (ok, re
 	tx.ExecContext(ctx, `UPDATE work_batches SET state = 'collected', finished_at = ?, verdict = ?, confidence = ?, n_ok = ?, n_redo = ? WHERE id = ?`,
 		now, verdictOr(task), task.Confidence, ok, redo, batchID)
 	if err := tx.Commit(); err != nil {
-		return ok, redo, err
+		return ok, redo, handed, err
 	}
 	if relDir != "" {
 		os.RemoveAll(t.V.Path(relDir)) // MachineFriends keeps its own copy of the inputs
 	}
-	return ok, redo, nil
+	return ok, redo, handed, nil
 }
 
 func readResults(path string) (map[int64]map[string]string, error) {

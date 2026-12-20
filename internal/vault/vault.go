@@ -26,7 +26,18 @@ type Config struct {
 	OwnerEmails []string          `toml:"owner_emails"`
 	Cadence     map[string]int    `toml:"cadence_months"` // provider -> months between pulls
 	FinHome     string            `toml:"fin_home"`
-	Models      map[string]string `toml:"models"` // recipe -> MachineFriends model name, overriding the automatic pick
+	FinHandoff  bool              `toml:"fin_handoff"` // copy financial documents into fin's inbox; off unless set, and needs fin_home
+	Models      map[string]string `toml:"models"`      // recipe -> MachineFriends model name, overriding the automatic pick
+	Engine      Engine            `toml:"engine"`
+}
+
+// Engine says what runs the model work: MachineFriends (default) or a
+// local Ollama server directly.
+type Engine struct {
+	Kind        string `toml:"kind"`         // "machinefriends" (default) or "ollama"
+	OllamaHost  string `toml:"ollama_host"`  // default http://localhost:11434
+	TextModel   string `toml:"text_model"`   // ollama engine: model for text recipes
+	VisionModel string `toml:"vision_model"` // ollama engine: model for image recipes
 }
 
 type Vault struct {
@@ -80,7 +91,20 @@ owner_name = ""
 owner_emails = []
 
 # Where the fin tool keeps its data (financial documents are handed to it).
-fin_home = "~/finance"
+# Both must be set for anything to be handed over; nothing is assumed.
+# fin_home = "~/finance"
+# Copy statements, payslips, receipts and bills into fin's inbox once classified.
+fin_handoff = false
+
+# What runs the model work. "machinefriends" schedules it around your use of
+# the Mac and checks results with a second model; "ollama" calls a local
+# Ollama server directly (run batches with "muninn work run").
+[engine]
+kind = "machinefriends"
+# kind = "ollama"
+# ollama_host = "http://localhost:11434"
+# text_model = "qwen3-next:80b-a3b-instruct-q4_K_M"
+# vision_model = "gemma4:26b"
 
 # Which MachineFriends model handles each recipe. Leave empty to let muninn
 # pick from what MachineFriends offers (local models only, always).

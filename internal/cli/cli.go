@@ -22,6 +22,7 @@ import (
 	"github.com/baldur/muninn/internal/catalog"
 	"github.com/baldur/muninn/internal/ingest"
 	"github.com/baldur/muninn/internal/ledger"
+	"github.com/baldur/muninn/internal/sniff"
 	"github.com/baldur/muninn/internal/vault"
 )
 
@@ -40,6 +41,10 @@ Usage: muninn <command> [flags]
   request PROVIDER [--date DATE] [--account NAME] [--note TEXT]
                           record that you asked a provider for your data
   providers               where to request each provider's data
+  reprocess [--all]       read stored exports again with today's readers (no duplicates)
+  sniff FILE [--depth N] [--entry PATH]
+                          a file's structure (keys, columns, counts), never its values:
+                          safe to share when a reader for a new format is needed
   work ...                enrich with local models via MachineFriends (muninn work for more)
 
 Every command takes --vault PATH. Output never includes archive content.
@@ -76,6 +81,8 @@ var commands = map[string]func([]string, io.Writer) error{
 	"request":   cmdRequest,
 	"providers": cmdProviders,
 	"work":      cmdWork,
+	"reprocess": cmdReprocess,
+	"sniff":     cmdSniff,
 }
 
 type env struct {
@@ -441,6 +448,56 @@ func cmdIngest(args []string, out io.Writer) error {
 		fmt.Fprintln(out, "inbox is empty")
 	}
 	return err
+}
+
+// ---- reprocess / sniff ----
+
+func cmdReprocess(args []string, out io.Writer) error {
+	fs, vp := newFlags("reprocess")
+	all := fs.Bool("all", false, "every export, not just those stored without a reader or failed")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	e, err := open(*vp)
+	if err != nil {
+		return err
+	}
+	defer e.Close()
+	var statuses []string
+	if *all {
+		statuses = []string{"stored", "failed", "extracting", "ingested"}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	results, err := ingest.Reprocess(ctx, e.v, e.l, statuses, func(s string) { fmt.Fprintln(out, s) })
+	for _, r := range results {
+		line := fmt.Sprintf("%-10s export %d → %s: %s new items", r.Status, r.ExportID, r.Provider, num(r.Items))
+		if r.SeenItems > 0 {
+			line += fmt.Sprintf(", %s already known", num(r.SeenItems))
+		}
+		if r.Err != nil {
+			line += ": " + r.Err.Error()
+		}
+		fmt.Fprintln(out, line)
+	}
+	if len(results) == 0 && err == nil {
+		fmt.Fprintln(out, "nothing to reprocess")
+	}
+	return err
+}
+
+func cmdSniff(args []string, out io.Writer) error {
+	fs, _ := newFlags("sniff")
+	depth := fs.Int("depth", 2, "folder depth to show inside zips (deeper names are often personal)")
+	entry := fs.String("entry", "", "look only at this entry inside a zip")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("usage: muninn sniff FILE")
+	}
+	return sniff.File(out, pos[0], sniff.Options{Depth: *depth, Entry: *entry})
 }
 
 // ---- request / providers ----

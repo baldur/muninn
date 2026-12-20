@@ -1,0 +1,253 @@
+package work
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/baldur/muninn/internal/vault"
+)
+
+// Documents and images: triage, packaging and what happens after.
+
+// planFiles adds a unit for every document and image item that has none.
+//
+//	document with a text layer     → document-classify (text model)
+//	document without one (scanned) → document-scan (vision model, first page as an image; needs pdftoppm for PDFs)
+//	image                          → image-describe (fast vision model)
+func planFiles(ctx context.Context, tx *sql.Tx, st *PlanStats, dry bool) error {
+	rows, err := tx.QueryContext(ctx, `SELECT i.id, i.kind, length(i.body), coalesce(json_extract(i.meta, '$.needs_ocr'), 0),
+		coalesce(json_extract(i.meta, '$.format'), '') FROM items i
+		WHERE i.kind IN ('document', 'image')
+		  AND NOT EXISTS (SELECT 1 FROM work_units u WHERE u.unit_key IN ('doc:' || i.id, 'scan:' || i.id, 'img:' || i.id))`)
+	if err != nil {
+		return err
+	}
+	type cand struct {
+		id           int64
+		kind, format string
+		chars        int
+		needsOCR     bool
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		var ocr int
+		rows.Scan(&c.id, &c.kind, &c.chars, &ocr, &c.format)
+		c.needsOCR = ocr != 0
+		cands = append(cands, c)
+	}
+	rows.Close()
+	_, errPdftoppm := exec.LookPath("pdftoppm")
+	now := time.Now().Format(time.RFC3339)
+	for _, c := range cands {
+		var key, recipe string
+		switch {
+		case c.kind == "image":
+			key, recipe = fmt.Sprintf("img:%d", c.id), "image-describe"
+		case !c.needsOCR:
+			key, recipe = fmt.Sprintf("doc:%d", c.id), "document-classify"
+		case c.format == "pdf" && errPdftoppm != nil:
+			st.SkippedNeedsTool++
+			continue
+		case c.format == "pdf":
+			key, recipe = fmt.Sprintf("scan:%d", c.id), "document-scan"
+		default:
+			st.SkippedNeedsTool++
+			continue
+		}
+		st.ByRecipe[recipe]++
+		st.New++
+		if dry {
+			continue
+		}
+		ids, _ := json.Marshal([]int64{c.id})
+		prof, _ := json.Marshal(map[string]any{"chars": c.chars, "format": c.format, "needs_ocr": c.needsOCR})
+		if _, err := tx.ExecContext(ctx, `INSERT INTO work_units(unit_key, recipe, item_ids, n_items, chars, profile, priority, state, updated_at)
+			VALUES (?, ?, ?, 1, ?, ?, ?, 'pending', ?)`, key, recipe, string(ids), c.chars, string(prof), Recipes[recipe].Priority, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// renderFile packages a document or image unit. It returns the file
+// extension and contents to put in the batch folder.
+func (t *Ticker) renderFile(ctx context.Context, u pendingUnit, budget int) (string, []byte, error) {
+	if len(u.ItemIDs) != 1 {
+		return "", nil, fmt.Errorf("unit %d: want one item", u.ID)
+	}
+	var title, body, rawPath, format string
+	err := t.L.DB.QueryRowContext(ctx, `SELECT i.title, i.body, e.raw_path, coalesce(json_extract(i.meta, '$.format'), '')
+		FROM items i JOIN exports e ON e.id = i.export_id WHERE i.id = ?`, u.ItemIDs[0]).Scan(&title, &body, &rawPath, &format)
+	if err != nil {
+		return "", nil, err
+	}
+	raw := t.V.Path(rawPath)
+	switch {
+	case strings.HasPrefix(u.Key, "doc:"):
+		header := fmt.Sprintf("Document file: %s\nFormat: %s, %d characters of text\n\n", title, format, len(body))
+		return ".txt", []byte(headTail(header, body, budget)), nil
+	case strings.HasPrefix(u.Key, "img:"):
+		b, err := os.ReadFile(raw)
+		return strings.ToLower(filepath.Ext(raw)), b, err
+	case strings.HasPrefix(u.Key, "scan:"):
+		b, err := firstPagePNG(ctx, raw)
+		return ".png", b, err
+	}
+	return "", nil, fmt.Errorf("unit %d: unknown kind %q", u.ID, u.Key)
+}
+
+// headTail keeps the start and the end of a long text: most documents say
+// what they are at the top and sum up at the bottom.
+func headTail(header, body string, budget int) string {
+	avail := budget - len(header) - 64
+	if len(body) <= avail {
+		return header + body
+	}
+	head := avail * 7 / 10
+	tail := avail - head
+	return header + cutAtRune(body, head) + "\n[… middle of the document left out …]\n" + body[len(body)-tailStart(body, tail):]
+}
+
+func tailStart(s string, n int) int {
+	if n >= len(s) {
+		return len(s)
+	}
+	i := len(s) - n
+	for i < len(s) && (s[i]&0xC0) == 0x80 {
+		i++
+	}
+	return len(s) - i
+}
+
+func firstPagePNG(ctx context.Context, pdf string) ([]byte, error) {
+	bin, err := exec.LookPath("pdftoppm")
+	if err != nil {
+		return nil, errors.New("pdftoppm not installed (brew install poppler)")
+	}
+	dir, err := os.MkdirTemp("", "muninn-scan-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	prefix := filepath.Join(dir, "page")
+	if err := exec.CommandContext(ctx, bin, "-png", "-r", "110", "-f", "1", "-l", "1", "-singlefile", pdf, prefix).Run(); err != nil {
+		return nil, errors.New("pdftoppm could not render the first page")
+	}
+	f, err := os.Open(prefix + ".png")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+// afterCollect acts on a finished derivation:
+//   - a document's own date fills in the item's date when it had none, so it shows in coverage and the timeline
+//   - its sensitivity is recorded on the item
+//   - financial documents are copied into fin's inbox (never moved; once per item)
+//
+// It returns a content-free note of what it did.
+func afterCollect(ctx context.Context, tx *sql.Tx, v *vault.Vault, recipe string, unitKey string, fields map[string]any) (handed bool, err error) {
+	if recipe != "document-classify" && recipe != "document-scan" {
+		return false, nil
+	}
+	var itemID int64
+	if _, err := fmt.Sscanf(unitKey[strings.Index(unitKey, ":")+1:], "%d", &itemID); err != nil {
+		return false, nil
+	}
+	str := func(k string) string { s, _ := fields[k].(string); return strings.TrimSpace(s) }
+	if d, err := time.Parse("2006-01-02", str("date")); err == nil && d.Year() > 1900 && d.Before(time.Now().AddDate(1, 0, 0)) {
+		tx.ExecContext(ctx, `UPDATE items SET ts = ?, year = ?, month = ? WHERE id = ? AND ts = ''`,
+			d.Format(time.RFC3339), d.Year(), int(d.Month()), itemID)
+	}
+	if s := str("sensitivity"); s != "" && s != "none" {
+		tx.ExecContext(ctx, `UPDATE items SET sensitivity = ? WHERE id = ? AND sensitivity = ''`, s, itemID)
+	}
+	switch str("doc_type") {
+	case "statement", "payslip", "receipt", "invoice", "bill", "tax":
+	default:
+		return false, nil
+	}
+	if str("finance") != "yes" {
+		return false, nil
+	}
+	return handOffToFin(ctx, tx, v, itemID)
+}
+
+// FinInbox is fin's inbox folder, or "" unless the vault's config names
+// fin_home explicitly and that folder has an inbox. There is deliberately
+// no default and no environment fallback: copying files into another
+// tool's inbox must be something the person switched on for this vault.
+func FinInbox(v *vault.Vault) string {
+	home := v.Config.FinHome
+	if home == "" {
+		return ""
+	}
+	if strings.HasPrefix(home, "~/") {
+		h, _ := os.UserHomeDir()
+		home = filepath.Join(h, home[2:])
+	}
+	inbox := filepath.Join(home, "inbox")
+	if st, err := os.Stat(inbox); err != nil || !st.IsDir() {
+		return ""
+	}
+	return inbox
+}
+
+func handOffToFin(ctx context.Context, tx *sql.Tx, v *vault.Vault, itemID int64) (bool, error) {
+	if !v.Config.FinHandoff {
+		return false, nil
+	}
+	inbox := FinInbox(v)
+	if inbox == "" {
+		return false, nil
+	}
+	var n int
+	tx.QueryRowContext(ctx, `SELECT count(*) FROM handoffs WHERE item_id = ? AND target = 'fin'`, itemID).Scan(&n)
+	if n > 0 {
+		return false, nil
+	}
+	var rawPath, sha string
+	if err := tx.QueryRowContext(ctx, `SELECT e.raw_path, e.sha256 FROM items i JOIN exports e ON e.id = i.export_id WHERE i.id = ?`,
+		itemID).Scan(&rawPath, &sha); err != nil {
+		return false, err
+	}
+	src := v.Path(rawPath)
+	dst := filepath.Join(inbox, filepath.Base(src))
+	if _, err := os.Stat(dst); err == nil {
+		dst = filepath.Join(inbox, sha[:8]+"-"+filepath.Base(src))
+	}
+	if err := copyFile(src, dst); err != nil {
+		return false, err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO handoffs(item_id, target, path, at) VALUES (?, 'fin', ?, ?)`, itemID, dst, time.Now().Format(time.RFC3339))
+	return err == nil, err
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}

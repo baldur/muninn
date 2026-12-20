@@ -33,9 +33,15 @@ var Providers = []Provider{
 	{"reddit", "Reddit", "posts", "https://www.reddit.com/settings/data-request", 12, ""},
 	{"github", "GitHub", "code, issues", "https://github.com/settings/admin", 12, ""},
 	{"dropbox", "Dropbox", "files", "https://www.dropbox.com", 12, ""},
+	{"chrome", "Chrome history (from Google Takeout)", "web visits", "", 0, "google-takeout"},
+	{"youtube", "YouTube watch and search history (from Google Takeout)", "videos", "", 0, "google-takeout"},
+	{"google-activity", "Google My Activity (from Google Takeout)", "searches, activity", "", 0, "google-takeout"},
+	{"google-location", "Google Location History (from Google Takeout)", "places, trips", "", 0, "google-takeout"},
+	{"google-calendar", "Google Calendar (from Google Takeout)", "events", "", 0, "google-takeout"},
+	{"google-photos", "Google Photos metadata (from Google Takeout)", "photos", "", 0, "google-takeout"},
 	{"pilot", "my_google_life pilot summaries", "summaries", "", 0, "pilot-summaries"},
 	{"fin", "fin (local finance tool)", "transactions", "", 1, ""},
-	{"documents", "Loose documents (PDFs, scans, letters)", "documents", "", 0, ""},
+	{"documents", "Loose documents (PDFs, scans, letters, images)", "documents", "", 0, "documents"},
 	{"unknown", "Not recognised yet", "", "", 0, ""},
 }
 

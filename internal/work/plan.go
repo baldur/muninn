@@ -23,6 +23,7 @@ type PlanStats struct {
 	Threads           int
 	SkippedSpamTrash  int
 	SkippedSummarized int
+	SkippedNeedsTool  int // scanned documents waiting for a tool (pdftoppm)
 	New, Updated      int
 	Unchanged         int
 	ByRecipe          map[string]int // units by recipe, new + updated + unchanged
@@ -161,6 +162,9 @@ func Plan(ctx context.Context, l *ledger.Ledger, opt PlanOptions) (PlanStats, er
 				st.Unchanged++
 			}
 		}
+	}
+	if err := planFiles(ctx, tx, &st, opt.DryRun); err != nil {
+		return st, err
 	}
 	if !opt.DryRun {
 		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO kv(k, v) VALUES ('planned_max_item', ?)`, itoa(int(maxID))); err != nil {

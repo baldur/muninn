@@ -19,6 +19,7 @@ import (
 
 // Item is one thing in a life: an email, an activity, a photo, a document.
 type Item struct {
+	Provider    string // set when it differs from the adapter's (a Takeout zip yields gmail, chrome, ... items)
 	Kind        string
 	ExternalID  string // unique within the provider; the dedupe key across exports
 	Time        time.Time
@@ -73,16 +74,8 @@ var Registry = []Adapter{
 	PilotSummaries{},
 	GmailMbox{},
 	Strava{},
-	storeOnly{name: "google-takeout", provider: "google", detect: func(p *Probe) bool {
-		return anyPrefix(p.ZipNames, "Takeout/")
-	}},
-	storeOnly{name: "documents", provider: "documents", detect: func(p *Probe) bool {
-		switch strings.ToLower(filepath.Ext(p.Name)) {
-		case ".pdf", ".docx", ".doc", ".txt", ".md", ".rtf", ".jpg", ".jpeg", ".png", ".heic", ".tif", ".tiff":
-			return true
-		}
-		return false
-	}},
+	Takeout{},
+	Documents{},
 	storeOnly{name: "unknown", provider: "unknown", detect: func(*Probe) bool { return true }},
 }
 

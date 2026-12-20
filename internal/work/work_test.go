@@ -298,7 +298,7 @@ func TestTickCycle(t *testing.T) {
 		e.email(t, th, "Me <"+owner+">", day(2018, 1, 2+i), strings.Repeat("Invented answer. ", 900))
 	}
 	mf := &fakeMF{t: t, caps: testCaps(), tasks: map[string]*Task{}}
-	tk := &Ticker{V: e.v, L: e.l, MF: mf}
+	tk := &Ticker{V: e.v, L: e.l, MF: mf, RequireManifest: true}
 	ctx := context.Background()
 
 	// Without the local-only manifest nothing is sent.
