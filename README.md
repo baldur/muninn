@@ -191,6 +191,26 @@ muninn work recipes            # each recipe's goal, schema, and which model wou
 muninn work status             # units per recipe and state, recent batches
 ```
 
+### Which model? Measure it
+
+Out of the box muninn picks from what MachineFriends reports: local models
+able to do the recipe, strongest first, and for text work a text-only model
+before a multimodal one. That last rule is a guess. `muninn work trial`
+replaces it with numbers from your own archive:
+
+```sh
+muninn work trial email-conversation   # the same 20 pending threads to every eligible local model
+muninn work trial                      # collect; per model: checked, passed, sec/item, tok/s
+muninn work trial adopt email-conversation   # pin the recommendation for new work
+```
+
+Trial tasks hold five items each, so MachineFriends' checker looks at every
+one. muninn keeps only counts and timings: trial output is never stored, and
+the sampled threads stay in the queue for the real run. The recommendation
+is the highest pass rate; when two models are within five points, the faster
+one, which matters across a hundred thousand threads. A model set in
+`config.toml [models]` still wins over an adopted one.
+
 ## Running with or without MachineFriends
 
 muninn's model work goes through a small interface (`internal/work.MF`:
@@ -213,7 +233,7 @@ Every 30 minutes, or straight away while there's work, the worker runs
 submits the next batch, then exits without waiting. What MachineFriends
 adds:
 - It runs only when you're away, on power, and with memory to spare.
-- It picks the model from what's installed (local only), pinned per recipe.
+- It runs the model muninn pins per recipe (local only; see "Which model?" above).
 - A second model checks a sample of every batch, or every item under the stricter check used for retries.
 - Confidence comes from what actually happened, not from what the model says.
 - It shares the Mac fairly with your other jobs.

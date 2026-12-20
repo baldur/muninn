@@ -42,7 +42,7 @@ code, schemas, prompts, plans and synthetic fixtures.
 - `internal/ledger`: SQLite (ncruces/go-sqlite3, pure Go). `schema.sql` is migration 1; add migrations to the slice and never edit a shipped one.
 - `internal/vault`: vault path, layout and `config.toml`.
 - `internal/catalog`: known providers, where to request data, and pull cadence.
-- `internal/work`: the work pipeline (triage → route → package → MachineFriends → collect). `recipes.go` defines goals and schemas, so bump `Version` when one changes. `mf.go` holds the MachineFriends client contract (1.x) and model picking (local models only, never cloud). `ollama.go` is the direct engine behind the same interface. `files.go` handles documents and images, plus the opt-in fin handoff (never default it on).
+- `internal/work`: the work pipeline (triage → route → package → MachineFriends → collect). `recipes.go` defines goals and schemas, so bump `Version` when one changes. `mf.go` holds the MachineFriends client contract (1.x) and model picking (local models only, never cloud). `ollama.go` is the direct engine behind the same interface. `trial.go` measures models per recipe (counts and timings only; trial output is never stored). `files.go` handles documents and images, plus the opt-in fin handoff (never default it on).
 - `docs/design.md`: architecture and the roadmap.
 
 ## Conventions

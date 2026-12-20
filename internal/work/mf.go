@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"time"
 )
 
 // MF is the part of the MachineFriends client contract (1.x) muninn uses.
@@ -55,6 +56,17 @@ type Task struct {
 	Verdict    string   `json:"verdict"`
 	Confidence *float64 `json:"confidence"`
 	Artifacts  []string `json:"artifacts"`
+	// Attempts is outside the client contract ("others may appear"); trials
+	// use it for timings when present and do without it otherwise.
+	Attempts []Attempt `json:"attempts,omitempty"`
+}
+
+type Attempt struct {
+	Model   string    `json:"model"`
+	Role    string    `json:"role"`
+	Started time.Time `json:"started"`
+	Ended   time.Time `json:"ended"`
+	OutTok  int       `json:"out_tokens"`
 }
 
 func (t *Task) Terminal() bool {
@@ -168,16 +180,7 @@ func CheckCaps(c *Caps) error {
 // override (config name) wins if it qualifies. Cloud models are never picked.
 func PickModel(c *Caps, r Recipe, override string) (ModelCap, error) {
 	var cands []ModelCap
-	for _, m := range c.Models {
-		if !m.Local || m.Strength < r.MinStrength {
-			continue
-		}
-		if r.Needs == NeedsVision && !m.Vision {
-			continue
-		}
-		if r.Needs == NeedsText && m.VisionOnly {
-			continue
-		}
+	for _, m := range Eligible(c, r) {
 		if override != "" && m.Name == override {
 			return m, nil
 		}
@@ -195,10 +198,29 @@ func PickModel(c *Caps, r Recipe, override string) (ModelCap, error) {
 			return a.Strength < b.Strength
 		}
 		// For text work, a dedicated text model before a multimodal one.
+		// A guess: muninn work trial measures it instead.
 		if r.Needs == NeedsText && a.Vision != b.Vision {
 			return !a.Vision
 		}
 		return a.Name < b.Name
 	})
 	return cands[0], nil
+}
+
+// Eligible lists the local models that can do a recipe's work.
+func Eligible(c *Caps, r Recipe) []ModelCap {
+	var out []ModelCap
+	for _, m := range c.Models {
+		if !m.Local || m.Strength < r.MinStrength {
+			continue
+		}
+		if r.Needs == NeedsVision && !m.Vision {
+			continue
+		}
+		if r.Needs == NeedsText && m.VisionOnly {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }

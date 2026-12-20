@@ -81,7 +81,7 @@ items ─► triage ─► route ─► package ─► MachineFriends data task 
 4. **Run**: one MachineFriends data task per batch:
    - `--local-only` on a vault whose `.machinefriends.json` says `"cloud": "never"`. Without both, muninn refuses to submit.
    - A closed JSON `--schema` (enums and numbers are checked mechanically).
-   - The executing model is pinned with `--model`. It's chosen from `capabilities`: local only, able to do the recipe (text or vision), strong enough. Overridable per recipe in `config.toml [models]`.
+   - The executing model is pinned with `--model`. It's chosen from `capabilities`: local only, able to do the recipe (text or vision), strong enough. A model adopted from `muninn work trial` (same sample to every eligible model, scored by MachineFriends' checker and timed) takes precedence, and `config.toml [models]` over both.
    - Batches are sized to stay well within the 60-minute task limit.
 5. **Collect**:
    - Items checked `ok`, or not sampled in an accepted batch, become derivations, recorded with the model, the recipe version and the MachineFriends task id.

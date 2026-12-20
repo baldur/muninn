@@ -401,3 +401,35 @@ func TestRenderMarksTheUser(t *testing.T) {
 		t.Errorf("the user's messages should be marked, not named:\n%s", text)
 	}
 }
+
+// Mail planned before the pilot's summaries arrived: the next plan takes
+// those queued units back out instead of redoing the pilot's work.
+func TestPlanWithdrawsUnitsSummarizedSince(t *testing.T) {
+	e := newEnv(t)
+	e.email(t, "early", "Ada Example <ada@example.com>", day(2015, 1, 1), "invented")
+	e.email(t, "early", "Me <"+owner+">", day(2015, 1, 2), "invented reply")
+	e.email(t, "other", "Bo Sample <bo@example.com>", day(2015, 2, 1), "invented")
+	ctx := context.Background()
+	if _, err := Plan(ctx, e.l, PlanOptions{OwnerEmails: []string{owner}}); err != nil {
+		t.Fatal(err)
+	}
+	if u := unitsByKey(t, e.l); u["thread:early"] == "" {
+		t.Fatalf("units: %v", u)
+	}
+	e.l.DB.Exec(`INSERT INTO derivations(target_key, kind, model, prompt_version, content, created_at) VALUES ('thread:early', 'summary', 'm', 'pilot-v1', '{}', 'now')`)
+	dry, err := Plan(ctx, e.l, PlanOptions{OwnerEmails: []string{owner}, DryRun: true})
+	if err != nil || dry.Withdrawn != 1 {
+		t.Fatalf("dry run: %+v %v", dry, err)
+	}
+	if u := unitsByKey(t, e.l); u["thread:early"] == "" {
+		t.Fatal("a dry run must not change the queue")
+	}
+	st, err := Plan(ctx, e.l, PlanOptions{OwnerEmails: []string{owner}})
+	if err != nil || st.Withdrawn != 1 {
+		t.Fatalf("plan: %+v %v", st, err)
+	}
+	u := unitsByKey(t, e.l)
+	if u["thread:early"] != "" || u["thread:other"] == "" {
+		t.Errorf("want only the summarized thread withdrawn: %v", u)
+	}
+}

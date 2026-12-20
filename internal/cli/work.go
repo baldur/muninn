@@ -24,6 +24,7 @@ const workUsage = `muninn work: enrich the archive with local models through Mac
   muninn work run [--batches N]  without MachineFriends: run batches on Ollama now, until done
   muninn work retry              put parked units back in the queue
   muninn work recipes            what each recipe asks, and which model would do it
+  muninn work trial ...          measure which local model does a recipe best (muninn work trial help)
 `
 
 // newMF is swapped in tests.
@@ -67,6 +68,8 @@ func cmdWork(args []string, out io.Writer) error {
 		return workRun(rest, out)
 	case "recipes":
 		return workRecipes(rest, out)
+	case "trial":
+		return workTrial(rest, out)
 	}
 	return fmt.Errorf("unknown work command %q\n\n%s", sub, workUsage)
 }
@@ -128,6 +131,9 @@ func workPlan(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "threads %s; skipped %s (spam/trash only), %s (already summarized)\n",
 		num(st.Threads), num(st.SkippedSpamTrash), num(st.SkippedSummarized))
+	if st.Withdrawn > 0 {
+		fmt.Fprintf(out, "withdrew %s queued units of threads skipped now (summarized since they were queued, or spam/trash only)\n", num(st.Withdrawn))
+	}
 	fmt.Fprintf(out, "units   %s new, %s grown since last plan, %s unchanged\n", num(st.New), num(st.Updated), num(st.Unchanged))
 	names := make([]string, 0, len(st.ByRecipe))
 	for n := range st.ByRecipe {
@@ -282,8 +288,11 @@ func workRecipes(args []string, out io.Writer) error {
 		return err
 	}
 	overrides := map[string]string{}
+	sources := map[string]string{}
 	if e, err := open(*vp); err == nil {
-		overrides = e.v.Config.Models
+		for n := range work.Recipes {
+			overrides[n], sources[n] = work.ModelFor(context.Background(), e.l, e.v.Config.Models, n)
+		}
 		e.Close()
 	}
 	var caps *work.Caps
@@ -309,6 +318,12 @@ func workRecipes(args []string, out io.Writer) error {
 		if capsErr == nil {
 			if m, err := work.PickModel(caps, r, overrides[n]); err == nil {
 				model = fmt.Sprintf("%s (%s, strength %d)", m.Name, m.Model, m.Strength)
+				switch {
+				case m.Name == overrides[n] && sources[n] == "trial":
+					model += ", chosen by trial"
+				case m.Name == overrides[n] && sources[n] == "config":
+					model += ", set in config.toml"
+				}
 			} else {
 				model = err.Error()
 			}

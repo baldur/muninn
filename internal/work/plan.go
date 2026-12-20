@@ -23,6 +23,7 @@ type PlanStats struct {
 	Threads           int
 	SkippedSpamTrash  int
 	SkippedSummarized int
+	Withdrawn         int // queued units of threads now skipped (summarized since, or spam/trash only), taken back out
 	SkippedNeedsTool  int // scanned documents waiting for a tool (pdftoppm)
 	New, Updated      int
 	Unchanged         int
@@ -115,12 +116,23 @@ func Plan(ctx context.Context, l *ledger.Ledger, opt PlanOptions) (PlanStats, er
 				break
 			}
 		}
-		if allJunk {
+		skip := false
+		switch {
+		case allJunk:
 			st.SkippedSpamTrash++
-			continue
-		}
-		if summarized[key] || anyAltSummarized(items, summarized) {
+			skip = true
+		case summarized[key] || anyAltSummarized(items, summarized):
 			st.SkippedSummarized++
+			skip = true
+		}
+		if skip {
+			// A unit queued before the thread's summary arrived (the pilot's
+			// summaries ingested after the mail, say) would redo that work.
+			n, err := withdrawThread(ctx, tx, key, opt.DryRun)
+			if err != nil {
+				return st, err
+			}
+			st.Withdrawn += n
 			continue
 		}
 		for _, part := range splitThread(key, items, opt.Budget) {
@@ -172,6 +184,27 @@ func Plan(ctx context.Context, l *ledger.Ledger, opt PlanOptions) (PlanStats, er
 		}
 	}
 	return st, tx.Commit()
+}
+
+// withdrawThread removes a thread's units that are queued and never tried.
+// Units in a batch or done are left alone.
+func withdrawThread(ctx context.Context, tx *sql.Tx, key string, dry bool) (int, error) {
+	// Parts are "thread:<key>#<label>": everything between "#" and "$" (the
+	// next byte) as a range, so the unit_key index does the work.
+	whole, lo, hi := "thread:"+key, "thread:"+key+"#", "thread:"+key+"$"
+	// The unary + keeps SQLite on the unit_key index rather than the state index (every pending unit).
+	where := `+state = 'pending' AND +attempts = 0 AND (unit_key = ? OR (unit_key > ? AND unit_key < ?))`
+	if dry {
+		var n int
+		err := tx.QueryRowContext(ctx, `SELECT count(*) FROM work_units WHERE `+where, whole, lo, hi).Scan(&n)
+		return n, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM work_units WHERE `+where, whole, lo, hi)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
 }
 
 func anyAltSummarized(items []emailInfo, summarized map[string]bool) bool {

@@ -78,6 +78,9 @@ func (t *Ticker) Tick(ctx context.Context) (Report, error) {
 	}
 
 	var notes []string
+	if c, _, err := t.CollectTrials(ctx); err == nil && c > 0 {
+		notes = append(notes, fmt.Sprintf("collected %d trial tasks", c))
+	}
 	// 1. Collect.
 	var batchID int64
 	var taskID string
@@ -182,7 +185,8 @@ func (t *Ticker) submitNext(ctx context.Context, caps *Caps) (taskID, summary st
 	if !ok {
 		return "", "", fmt.Errorf("unknown recipe %q", recipeName)
 	}
-	model, err := PickModel(caps, r, t.Models[r.Name])
+	override, _ := ModelFor(ctx, t.L, t.Models, r.Name)
+	model, err := PickModel(caps, r, override)
 	if err != nil {
 		return "", "", err
 	}
