@@ -177,3 +177,25 @@ func TestZipFlow(t *testing.T) {
 		t.Errorf("slice dates: %q %q", ts, tsEnd)
 	}
 }
+
+// Queued file units follow their recipe's priority when it changes.
+func TestPlanFollowsRecipePriority(t *testing.T) {
+	e := newEnv(t)
+	os.WriteFile(filepath.Join(e.v.Inbox(), "note.txt"), []byte("An invented note about a garden, written by Test Owner in 2020."), 0o600)
+	if _, err := ingest.Ingest(context.Background(), e.v, e.l, ingest.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Plan(context.Background(), e.l, PlanOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	e.l.DB.Exec(`UPDATE work_units SET priority = 1 WHERE recipe = 'document-classify'`) // as if queued under an older priority
+	st, err := Plan(context.Background(), e.l, PlanOptions{})
+	if err != nil || st.Reprioritized != 1 {
+		t.Fatalf("reprioritized %d, %v", st.Reprioritized, err)
+	}
+	var p int
+	e.l.DB.QueryRow(`SELECT priority FROM work_units WHERE recipe = 'document-classify'`).Scan(&p)
+	if p != Recipes["document-classify"].Priority {
+		t.Errorf("priority %d", p)
+	}
+}

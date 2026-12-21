@@ -131,6 +131,9 @@ func workPlan(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "threads %s; skipped %s (spam/trash only), %s (already summarized)\n",
 		num(st.Threads), num(st.SkippedSpamTrash), num(st.SkippedSummarized))
+	if st.Reprioritized > 0 {
+		fmt.Fprintf(out, "moved %s queued units to their recipe's current priority\n", num(st.Reprioritized))
+	}
 	if st.Withdrawn > 0 {
 		fmt.Fprintf(out, "withdrew %s queued units of threads skipped now (summarized since they were queued, or spam/trash only)\n", num(st.Withdrawn))
 	}

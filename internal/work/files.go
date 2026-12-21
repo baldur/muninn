@@ -49,6 +49,24 @@ func planFiles(ctx context.Context, tx *sql.Tx, st *PlanStats, dry bool) error {
 		cands = append(cands, c)
 	}
 	rows.Close()
+	// File units take their recipe's priority; when a recipe's priority
+	// changes, queued units follow it. (Email units have per-thread
+	// priorities and are left alone.)
+	for _, name := range []string{"document-classify", "document-scan", "image-describe", "records-describe"} {
+		p := Recipes[name].Priority
+		if dry {
+			var n int
+			tx.QueryRowContext(ctx, `SELECT count(*) FROM work_units WHERE recipe = ? AND state = 'pending' AND priority <> ?`, name, p).Scan(&n)
+			st.Reprioritized += n
+			continue
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE work_units SET priority = ? WHERE recipe = ? AND state = 'pending' AND priority <> ?`, p, name, p)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		st.Reprioritized += int(n)
+	}
 	_, errPdftoppm := exec.LookPath("pdftoppm")
 	now := time.Now().Format(time.RFC3339)
 	for _, c := range cands {

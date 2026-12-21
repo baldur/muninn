@@ -25,6 +25,7 @@ type PlanStats struct {
 	SkippedSummarized int
 	Withdrawn         int // queued units of threads now skipped (summarized since, or spam/trash only), taken back out
 	SkippedNeedsTool  int // scanned documents waiting for a tool (pdftoppm)
+	Reprioritized     int // queued file units moved to their recipe's current priority
 	New, Updated      int
 	Unchanged         int
 	ByRecipe          map[string]int // units by recipe, new + updated + unchanged

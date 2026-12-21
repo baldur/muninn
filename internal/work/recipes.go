@@ -144,7 +144,10 @@ func init() {
 	// CSV...): no reader per service, the model works out what they are.
 	Recipes["records-describe"] = Recipe{
 		Name: "records-describe", Version: 1, Needs: NeedsText, MinStrength: 3, PreferStrong: true,
-		Rigor: "standard", BatchSize: 12, Priority: 20, Kind: "label",
+		// Priority 22: above the email backlog (20 and below), so every
+		// source gets read early and the timeline fills in across a life,
+		// not one mailbox first; below single documents (24-25).
+		Rigor: "standard", BatchSize: 12, Priority: 22, Kind: "label",
 		Goal: `Each item is a slice of a data file from one of the archive owner's own exports (JSON, CSV or similar), ` +
 			`from a service the archive does not know in advance: chats with an assistant, fitness and sleep data, purchases, ` +
 			`locations, settings, logs... It holds one or more records (or part of one long record) in file order; a line may ` +
