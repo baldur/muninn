@@ -25,10 +25,11 @@ import (
 //	document without one (scanned) → document-scan (vision model, first page as an image; needs pdftoppm for PDFs)
 //	image                          → image-describe (fast vision model)
 //	records (a slice of a data file) → records-describe (text model)
+//	note (Evernote...)             → document-classify
 func planFiles(ctx context.Context, tx *sql.Tx, st *PlanStats, dry bool) error {
 	rows, err := tx.QueryContext(ctx, `SELECT i.id, i.kind, length(i.body), coalesce(json_extract(i.meta, '$.needs_ocr'), 0),
 		coalesce(json_extract(i.meta, '$.format'), '') FROM items i
-		WHERE i.kind IN ('document', 'image', 'records')
+		WHERE i.kind IN ('document', 'image', 'records', 'note')
 		  AND coalesce(json_extract(i.meta, '$.empty'), 0) = 0
 		  AND NOT EXISTS (SELECT 1 FROM work_units u WHERE u.unit_key IN ('doc:' || i.id, 'scan:' || i.id, 'img:' || i.id, 'rec:' || i.id))`)
 	if err != nil {
@@ -74,6 +75,8 @@ func planFiles(ctx context.Context, tx *sql.Tx, st *PlanStats, dry bool) error {
 		switch {
 		case c.kind == "image":
 			key, recipe = fmt.Sprintf("img:%d", c.id), "image-describe"
+		case c.kind == "note": // Evernote and other notes: read like a text document
+			key, recipe = fmt.Sprintf("doc:%d", c.id), "document-classify"
 		case c.kind == "records":
 			key, recipe = fmt.Sprintf("rec:%d", c.id), "records-describe"
 		case !c.needsOCR:
@@ -262,10 +265,13 @@ func handOffToFin(ctx context.Context, tx *sql.Tx, v *vault.Vault, itemID int64)
 	if n > 0 {
 		return false, nil
 	}
-	var rawPath, sha, locator string
-	if err := tx.QueryRowContext(ctx, `SELECT e.raw_path, e.sha256, i.locator FROM items i JOIN exports e ON e.id = i.export_id WHERE i.id = ?`,
-		itemID).Scan(&rawPath, &sha, &locator); err != nil {
+	var rawPath, sha, locator, kind string
+	if err := tx.QueryRowContext(ctx, `SELECT e.raw_path, e.sha256, i.locator, i.kind FROM items i JOIN exports e ON e.id = i.export_id WHERE i.id = ?`,
+		itemID).Scan(&rawPath, &sha, &locator, &kind); err != nil {
 		return false, err
+	}
+	if kind != "document" || strings.Contains(locator, "#") {
+		return false, nil // only whole files: a note or a slice would hand over the file it sits in
 	}
 	raw, _ := v.RawFile(rawPath)
 	src, done, err := adapters.Materialize(raw, locator) // the document itself, also when it sits inside a zip

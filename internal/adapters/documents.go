@@ -40,6 +40,7 @@ var docExts = map[string]string{
 	".doc": "textutil", ".rtf": "textutil", ".odt": "textutil",
 	".html": "html", ".htm": "html", ".xhtml": "html",
 	".xml": "text", ".gpx": "text", ".tcx": "text", ".kml": "text", ".ics": "text", ".vcf": "text", ".yaml": "text", ".yml": "text",
+	".enex": "enex",
 	".json": "records", ".jsonl": "records", ".ndjson": "records", ".csv": "records", ".tsv": "records",
 	".jpg": "image", ".jpeg": "image", ".png": "image", ".heic": "image", ".tif": "image", ".tiff": "image", ".webp": "image",
 	".mp4": "video", ".mov": "video", ".m4v": "video", ".3gp": "video", ".mts": "video", ".m2ts": "video",
@@ -103,6 +104,8 @@ func readFile(ctx context.Context, path, name, locator string, emit func(Record)
 		}
 	case "records":
 		return splitRecords(path, it, emit)
+	case "enex":
+		return readENEX(path, name, locator, emit)
 	case "text":
 		b, err := readCapped(path, maxDocText*4)
 		if err != nil {
@@ -198,7 +201,7 @@ func htmlText(s string) string {
 	s = reHTMLBreak.ReplaceAllString(s, "\n")
 	s = reHTMLCell.ReplaceAllString(s, "\t")
 	s = reXMLTag.ReplaceAllString(s, " ")
-	s = html.UnescapeString(s)
+	s = strings.ReplaceAll(html.UnescapeString(s), "\u00a0", " ")
 	lines := strings.Split(s, "\n")
 	for i, l := range lines {
 		lines[i] = strings.TrimSpace(reSpaces.ReplaceAllString(l, " "))

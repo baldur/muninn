@@ -26,6 +26,7 @@ var Providers = []Provider{
 	{"linkedin", "LinkedIn", "career, messages", "https://www.linkedin.com/mypreferences/d/download-my-data", 12, ""},
 	{"x", "X / Twitter", "posts", "https://x.com/settings/download_your_data", 12, ""},
 	{"netflix", "Netflix", "viewing", "https://www.netflix.com/account/getmyinfo", 12, ""},
+	{"evernote", "Evernote (export notebooks as ENEX, or evernote-backup for all)", "notes", "https://github.com/vzhd1701/evernote-backup", 12, "evernote"},
 	{"microsoft", "Microsoft (Outlook, Skype, OneDrive)", "email, messages", "https://account.microsoft.com/privacy", 12, ""},
 	{"uber", "Uber", "trips", "https://myprivacy.uber.com", 12, ""},
 	{"airbnb", "Airbnb", "travel", "https://www.airbnb.com/account-settings/privacy-and-sharing", 12, ""},
