@@ -26,7 +26,7 @@ type PlanStats struct {
 	SkippedSummarized int
 	Withdrawn         int // queued units of threads now skipped (summarized since, or spam/trash only), taken back out
 	SkippedNeedsTool  int // scanned documents waiting for a tool (pdftoppm)
-	Reprioritized     int // queued file units moved to their recipe's current priority
+	Reprioritized     int // queued units moved to their current priority
 	New, Updated      int
 	Unchanged         int
 	ByRecipe          map[string]int // units by recipe, new + updated + unchanged
@@ -136,8 +136,8 @@ func Plan(ctx context.Context, l *ledger.Ledger, opt PlanOptions) (PlanStats, er
 		}
 		for _, part := range splitThread(key, items, opt.Budget) {
 			pr := profileEmail(part, st.OwnerKnown)
-			recipe, prio := routeEmail(pr, opt.Budget)
-			prio += Recipes[recipe].Priority
+			recipe, score := routeEmail(pr, opt.Budget)
+			prio := UnitPriority(recipe, score)
 			ids := make([]int64, len(part.Items))
 			for i, it := range part.Items {
 				ids[i] = it.ID
@@ -147,9 +147,9 @@ func Plan(ctx context.Context, l *ledger.Ledger, opt PlanOptions) (PlanStats, er
 			st.ByRecipe[recipe]++
 
 			var id int64
-			var n int
+			var n, oldPrio int
 			var state string
-			err := tx.QueryRowContext(ctx, `SELECT id, n_items, state FROM work_units WHERE unit_key = ?`, part.Key).Scan(&id, &n, &state)
+			err := tx.QueryRowContext(ctx, `SELECT id, n_items, state, priority FROM work_units WHERE unit_key = ?`, part.Key).Scan(&id, &n, &state, &oldPrio)
 			switch {
 			case errors.Is(err, sql.ErrNoRows):
 				st.New++
@@ -171,6 +171,15 @@ func Plan(ctx context.Context, l *ledger.Ledger, opt PlanOptions) (PlanStats, er
 				}
 			default:
 				st.Unchanged++
+				if state == "pending" && oldPrio != prio {
+					// queued under an older priority scheme: follow the current one
+					st.Reprioritized++
+					if !opt.DryRun {
+						if _, err := tx.ExecContext(ctx, `UPDATE work_units SET priority = ? WHERE id = ?`, prio, id); err != nil {
+							return st, err
+						}
+					}
+				}
 			}
 		}
 	}

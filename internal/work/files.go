@@ -54,7 +54,7 @@ func planFiles(ctx context.Context, tx *sql.Tx, st *PlanStats, dry bool) error {
 	// changes, queued units follow it. (Email units have per-thread
 	// priorities and are left alone.)
 	for _, name := range []string{"document-classify", "document-scan", "image-describe", "records-describe"} {
-		p := Recipes[name].Priority
+		p := UnitPriority(name, 0)
 		if dry {
 			var n int
 			tx.QueryRowContext(ctx, `SELECT count(*) FROM work_units WHERE recipe = ? AND state = 'pending' AND priority <> ?`, name, p).Scan(&n)
@@ -98,7 +98,7 @@ func planFiles(ctx context.Context, tx *sql.Tx, st *PlanStats, dry bool) error {
 		ids, _ := json.Marshal([]int64{c.id})
 		prof, _ := json.Marshal(map[string]any{"chars": c.chars, "format": c.format, "needs_ocr": c.needsOCR})
 		if _, err := tx.ExecContext(ctx, `INSERT INTO work_units(unit_key, recipe, item_ids, n_items, chars, profile, priority, state, updated_at)
-			VALUES (?, ?, ?, 1, ?, ?, ?, 'pending', ?)`, key, recipe, string(ids), c.chars, string(prof), Recipes[recipe].Priority, now); err != nil {
+			VALUES (?, ?, ?, 1, ?, ?, ?, 'pending', ?)`, key, recipe, string(ids), c.chars, string(prof), UnitPriority(recipe, 0), now); err != nil {
 			return err
 		}
 	}

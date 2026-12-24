@@ -50,6 +50,13 @@ type Field struct {
 	Spec string // "a|b|c", "number", or a description
 }
 
+// UnitPriority is a queued unit's priority: the recipe's priority decides
+// the order between recipes, and score (0-99, e.g. how telling an email
+// thread looks) only orders units of the same recipe.
+func UnitPriority(recipe string, score int) int {
+	return Recipes[recipe].Priority*100 + min(max(score, 0), 99)
+}
+
 func (r Recipe) PromptVersion() string { return r.Name + "/v" + itoa(r.Version) }
 
 // SchemaJSON is the --schema argument (JSON form, so descriptions may contain commas).

@@ -195,7 +195,7 @@ func TestPlanFollowsRecipePriority(t *testing.T) {
 	}
 	var p int
 	e.l.DB.QueryRow(`SELECT priority FROM work_units WHERE recipe = 'document-classify'`).Scan(&p)
-	if p != Recipes["document-classify"].Priority {
+	if p != UnitPriority("document-classify", 0) {
 		t.Errorf("priority %d", p)
 	}
 }
@@ -245,5 +245,21 @@ func TestTheOwnerByAnyAddressOrSpellingOfTheirName(t *testing.T) {
 	}
 	if newOwner("", nil).known() || newOwner("Pat", nil).is("Pat Smith") {
 		t.Error("no owner, or a one-word name, matches nobody by name")
+	}
+}
+
+// A recipe's priority decides the order between recipes: no thread score
+// lifts a unit above a recipe ranked higher (the user's own long email
+// conversations once outranked every document and data file).
+func TestUnitPriorityBands(t *testing.T) {
+	for a, ra := range Recipes {
+		for b, rb := range Recipes {
+			if ra.Priority > rb.Priority && UnitPriority(a, 0) <= UnitPriority(b, 1000) {
+				t.Errorf("%s (lowest) does not outrank %s (highest)", a, b)
+			}
+		}
+	}
+	if UnitPriority("email-conversation", 20) >= UnitPriority("records-describe", 0) {
+		t.Error("an email conversation outranks a data-file slice")
 	}
 }
