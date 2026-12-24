@@ -199,3 +199,51 @@ func TestPlanFollowsRecipePriority(t *testing.T) {
 		t.Errorf("priority %d", p)
 	}
 }
+
+func TestTidyFields(t *testing.T) {
+	f := map[string]any{
+		"people":   "Ann Example <ann@example.com>; Pat Owner; pat@example.org; Pat Owner <other@example.net>; Bo",
+		"date":     "2024-05-02",
+		"date_end": "2024-05-02",
+	}
+	tidyFields("email-conversation", f, newOwner("Pat Owner", []string{"pat@example.org", "Other@example.net"}))
+	if got := f["people"]; got != "Ann Example <ann@example.com>; Bo" {
+		t.Errorf("people = %q", got)
+	}
+	if got := f["date_end"]; got != "" {
+		t.Errorf("date_end = %q, want empty", got)
+	}
+	g := map[string]any{"date": "2024-05-02", "date_end": "2024-06-01"}
+	tidyFields("records-describe", g, newOwner("", nil))
+	if g["date_end"] != "2024-06-01" {
+		t.Errorf("date_end changed: %q", g["date_end"])
+	}
+}
+
+func TestTheOwnerByAnyAddressOrSpellingOfTheirName(t *testing.T) {
+	o := newOwner("Pát Øwner", []string{"pat@example.org"})
+	for _, p := range []string{
+		"pat@example.org", "PAT+shop@example.org", "Someone <pat+x@Example.org>",
+		"Owner, Pat", "Pat Q Owner <pq@work.example.com>", "Pat Quincy Owner", "pat.owner@old-job.example.net",
+		`"Owner, Pat" <powner@example.net>`, "pát øwner",
+	} {
+		if !o.is(p) {
+			t.Errorf("%q should be the owner", p)
+		}
+	}
+	for _, p := range []string{
+		"Pat", "Pat Smith <pat@example.com>", "Ann Owner <ann@example.com>", "patowner@example.com", "", "Ann Example",
+	} {
+		if o.is(p) {
+			t.Errorf("%q is not the owner", p)
+		}
+	}
+	f := map[string]any{"people": "Owner, Pat; Ann Example <ann@example.com>; Pat Q Owner <pq@work.example.com>; pat+news@example.org"}
+	tidyFields("email-conversation", f, o)
+	if f["people"] != "Ann Example <ann@example.com>" {
+		t.Errorf("people = %q", f["people"])
+	}
+	if newOwner("", nil).known() || newOwner("Pat", nil).is("Pat Smith") {
+		t.Error("no owner, or a one-word name, matches nobody by name")
+	}
+}

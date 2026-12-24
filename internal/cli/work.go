@@ -121,7 +121,7 @@ func workPlan(args []string, out io.Writer) error {
 	}
 	defer e.Close()
 	st, err := work.Plan(context.Background(), e.l, work.PlanOptions{
-		OwnerEmails: e.v.Config.OwnerEmails, IncludeSummarized: *inc, DryRun: *dry,
+		OwnerEmails: e.v.Config.OwnerEmails, OwnerName: e.v.Config.OwnerName, IncludeSummarized: *inc, DryRun: *dry,
 	})
 	if err != nil {
 		return err

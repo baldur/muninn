@@ -13,6 +13,7 @@ import (
 
 type PlanOptions struct {
 	OwnerEmails       []string
+	OwnerName         string
 	Budget            int  // per-item character limit for the model (MachineFriends' max_item_chars, less a margin)
 	IncludeSummarized bool // also plan threads that already have a summary (e.g. from the pilot)
 	DryRun            bool
@@ -42,10 +43,7 @@ func Plan(ctx context.Context, l *ledger.Ledger, opt PlanOptions) (PlanStats, er
 		opt.Budget = DefaultBudget
 	}
 	st := PlanStats{ByRecipe: map[string]int{}, OwnerKnown: len(opt.OwnerEmails) > 0}
-	owner := map[string]bool{}
-	for _, e := range opt.OwnerEmails {
-		owner[strings.ToLower(strings.TrimSpace(e))] = true
-	}
+	me := newOwner(opt.OwnerName, opt.OwnerEmails)
 
 	summarized := map[string]bool{}
 	if !opt.IncludeSummarized {
@@ -84,7 +82,7 @@ func Plan(ctx context.Context, l *ledger.Ledger, opt PlanOptions) (PlanStats, er
 		maxID = max(maxID, it.ID)
 		it.Time, _ = time.Parse(time.RFC3339, ts)
 		it.From = AddrOf(from)
-		it.Owner = owner[it.From]
+		it.Owner = me.is(from)
 		it.Automated = !it.Owner && IsAutomated(it.From)
 		it.Chars = len(StripQuotes(body))
 		it.SpamTrash = strings.Contains(labels, `"Spam"`) || strings.Contains(labels, `"Trash"`)

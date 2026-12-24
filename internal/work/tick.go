@@ -116,7 +116,7 @@ func (t *Ticker) Tick(ctx context.Context) (Report, error) {
 		if caps.Limits.MaxItemChars > 0 {
 			budget = caps.Limits.MaxItemChars - 400
 		}
-		st, err := Plan(ctx, t.L, PlanOptions{OwnerEmails: t.V.Config.OwnerEmails, Budget: budget})
+		st, err := Plan(ctx, t.L, PlanOptions{OwnerEmails: t.V.Config.OwnerEmails, OwnerName: t.V.Config.OwnerName, Budget: budget})
 		if err != nil {
 			return Report{}, err
 		}
@@ -324,10 +324,7 @@ func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (str
 	}
 	defer rows.Close()
 	var msgs []renderedMessage
-	owner := map[string]bool{}
-	for _, e := range t.V.Config.OwnerEmails {
-		owner[strings.ToLower(strings.TrimSpace(e))] = true
-	}
+	me := newOwner(t.V.Config.OwnerName, t.V.Config.OwnerEmails)
 	people := map[string]bool{}
 	var plist []string
 	var first, last, subject string
@@ -348,7 +345,7 @@ func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (str
 			Name string `json:"name"`
 		}
 		json.Unmarshal([]byte(atts), &al)
-		if owner[AddrOf(from)] {
+		if me.is(from) {
 			from = "the user"
 		}
 		m := renderedMessage{Date: date, From: from, Body: StripQuotes(body)}
@@ -359,7 +356,7 @@ func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (str
 			m.Subject = title
 		}
 		for _, p := range peopleList(ppl) {
-			if owner[AddrOf(p)] {
+			if me.is(p) {
 				continue // the user is never one of "the people"
 			}
 			if !people[p] && len(plist) < 15 {
@@ -375,9 +372,16 @@ func (t *Ticker) renderUnit(ctx context.Context, u pendingUnit, budget int) (str
 		fmt.Fprintf(&h, "Part: only the messages from %s of a longer thread\n", u.Key[i+1:])
 	}
 	fmt.Fprintf(&h, "Dates: %s to %s\nMessages: %d\nOther people: %s\n", first, last, len(msgs), strings.Join(plist, "; "))
-	if len(owner) > 0 {
-		fmt.Fprintf(&h, "Messages from the user are marked \"From: the user\". The user's own addresses (%s) never go in people.\n",
-			strings.Join(t.V.Config.OwnerEmails, ", "))
+	if me.known() {
+		h.WriteString("Messages from the user are marked \"From: the user\".")
+		if len(t.V.Config.OwnerEmails) > 0 {
+			fmt.Fprintf(&h, " The user's own addresses (%s, also with a +tag) never go in people.", strings.Join(t.V.Config.OwnerEmails, ", "))
+		}
+		h.WriteString("\n")
+	}
+	if n := strings.TrimSpace(t.V.Config.OwnerName); n != "" {
+		fmt.Fprintf(&h, "The user's name is %s, also when written surname first, with a middle name or initial, or at any "+
+			"other address: that is the user, never one of the people.\n", n)
 	}
 	h.WriteString("\n")
 	text, _ := packThread(h.String(), msgs, budget)
@@ -436,6 +440,7 @@ func (t *Ticker) collect(ctx context.Context, batchID int64, task *Task) (ok, re
 					fields[k] = v
 				}
 			}
+			tidyFields(recipeName, fields, newOwner(t.V.Config.OwnerName, t.V.Config.OwnerEmails))
 			fields["_mf_task"] = task.ID
 			fields["_check"] = row["_check"]
 			content, _ := json.Marshal(fields)

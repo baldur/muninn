@@ -308,3 +308,25 @@ func copyFile(src, dst string) error {
 	}
 	return out.Close()
 }
+
+// tidyFields fixes, in code, what a model gets wrong often and a rule can
+// settle for certain: the user is never one of their own "people", and a
+// date_end that repeats date says nothing.
+func tidyFields(recipe string, fields map[string]any, o ownerID) {
+	if s, ok := fields["people"].(string); ok && s != "" {
+		var keep []string
+		for _, p := range strings.Split(s, ";") {
+			p = strings.TrimSpace(p)
+			if p == "" || o.is(p) {
+				continue
+			}
+			keep = append(keep, p)
+		}
+		fields["people"] = strings.Join(keep, "; ")
+	}
+	if d, _ := fields["date"].(string); d != "" {
+		if e, _ := fields["date_end"].(string); strings.TrimSpace(e) == strings.TrimSpace(d) {
+			fields["date_end"] = ""
+		}
+	}
+}
