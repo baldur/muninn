@@ -174,6 +174,14 @@ func (t *Ticker) notSkipped() (string, []any) {
 	return " AND recipe NOT IN (?" + strings.Repeat(", ?", len(t.Skip)-1) + ")", args
 }
 
+// lastWasRetry: the latest batch submitted was a retry (retries are the
+// only batches sent "thorough"; no recipe's own rigor is).
+func (t *Ticker) lastWasRetry(ctx context.Context) bool {
+	var rigor string
+	t.L.DB.QueryRowContext(ctx, `SELECT rigor FROM work_batches ORDER BY id DESC LIMIT 1`).Scan(&rigor)
+	return rigor == "thorough"
+}
+
 type pendingUnit struct {
 	ID       int64
 	Key      string
@@ -196,6 +204,17 @@ func (t *Ticker) submitNext(ctx context.Context, caps *Caps) (taskID, summary st
 	}
 	if err != nil {
 		return "", "", err
+	}
+	// Retries and first attempts take turns: after a retry batch, first
+	// attempts go next when there are any. Retries are the hard units and
+	// are often rejected again, and MachineFriends backs off a chore whose
+	// batches fail in a row, so a run of them would stall everything else.
+	if retry && t.lastWasRetry(ctx) {
+		var fresh string
+		if t.L.DB.QueryRowContext(ctx, `SELECT recipe FROM work_units WHERE state = 'pending' AND attempts = 0`+not+`
+			ORDER BY priority DESC, id LIMIT 1`, args...).Scan(&fresh) == nil {
+			recipeName, retry = fresh, false
+		}
 	}
 	r, ok := Recipes[recipeName]
 	if !ok {

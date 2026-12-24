@@ -460,3 +460,40 @@ func TestSkippedRecipesWait(t *testing.T) {
 		t.Errorf("the skipped unit stays planned: %d", waiting)
 	}
 }
+
+func TestRetriesAndFirstAttemptsTakeTurns(t *testing.T) {
+	for _, c := range []struct {
+		last, want string
+	}{
+		{"thorough", "email-bulk"},         // after a retry batch, a fresh unit goes
+		{"standard", "email-conversation"}, // otherwise the retry, being first in line
+	} {
+		e := newEnv(t)
+		e.email(t, "news", "Example News <news@example.com>", day(2019, 3, 1), "Invented newsletter.")
+		e.email(t, "chat", "Ada Example <ada@example.com>", day(2019, 3, 2), "Invented question")
+		e.email(t, "chat", "Me <"+owner+">", day(2019, 3, 3), "Invented answer")
+		os.WriteFile(e.v.Path(".machinefriends.json"), []byte(`{"cloud": "never"}`), 0o600)
+		ctx := context.Background()
+		if _, err := Plan(ctx, e.l, PlanOptions{OwnerEmails: []string{owner}}); err != nil {
+			t.Fatal(err)
+		}
+		e.l.DB.Exec(`UPDATE work_units SET attempts = 1, priority = 100000 WHERE recipe = 'email-conversation'`)
+		e.l.DB.Exec(`INSERT INTO work_batches(recipe, model, rigor, n_units, dir, submitted_at, state)
+			VALUES ('email-conversation', 'm', ?, 1, '', '2019-01-01T00:00:00Z', 'collected')`, c.last)
+		mf := &fakeMF{t: t, caps: testCaps(), tasks: map[string]*Task{}}
+		if _, err := (&Ticker{V: e.v, L: e.l, MF: mf}).Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if len(mf.submitted) != 1 || !strings.Contains(mf.submitted[0].Title, c.want) {
+			t.Errorf("after a %s batch, %s goes next: %+v", c.last, c.want, mf.submitted)
+		}
+	}
+}
+
+func TestNoRecipeIsThoroughOnItsOwn(t *testing.T) {
+	for name, r := range Recipes {
+		if r.Rigor == "thorough" {
+			t.Errorf("%s: thorough marks retries (lastWasRetry); give it another rigor", name)
+		}
+	}
+}
