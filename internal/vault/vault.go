@@ -26,9 +26,10 @@ type Config struct {
 	OwnerEmails []string          `toml:"owner_emails"`
 	Cadence     map[string]int    `toml:"cadence_months"` // provider -> months between pulls
 	FinHome     string            `toml:"fin_home"`
-	FinHandoff  bool              `toml:"fin_handoff"` // copy financial documents into fin's inbox; off unless set, and needs fin_home
-	Models      map[string]string `toml:"models"`      // recipe -> MachineFriends model name, overriding the automatic pick
-	RawRoots    []string          `toml:"raw_roots"`   // other places raw/ exports may live (an external drive)
+	FinHandoff  bool              `toml:"fin_handoff"`  // copy financial documents into fin's inbox; off unless set, and needs fin_home
+	Models      map[string]string `toml:"models"`       // recipe -> MachineFriends model name, overriding the automatic pick
+	Skip        []string          `toml:"skip_recipes"` // recipes whose units stay planned but are never submitted
+	RawRoots    []string          `toml:"raw_roots"`    // other places raw/ exports may live (an external drive)
 	Engine      Engine            `toml:"engine"`
 }
 
@@ -143,6 +144,11 @@ kind = "machinefriends"
 # ollama_host = "http://localhost:11434"
 # text_model = "qwen3-next:80b-a3b-instruct-q4_K_M"
 # vision_model = "gemma4:26b"
+
+# Recipes to leave out for now: their units stay planned, and come back
+# when the recipe is taken off this list. For example newsletters and
+# receipts (email-bulk):
+# skip_recipes = ["email-bulk"]
 
 # Which MachineFriends model handles each recipe. Leave empty to let muninn
 # pick from what MachineFriends offers (local models only, always).

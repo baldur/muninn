@@ -38,6 +38,7 @@ type Ticker struct {
 	L      *ledger.Ledger
 	MF     MF
 	Models map[string]string // recipe → model name override (from config)
+	Skip   []string          // recipes never submitted (from config); their units wait
 	// RequireManifest: with MachineFriends, refuse to submit unless the
 	// vault's .machinefriends.json says "cloud": "never".
 	RequireManifest bool
@@ -154,9 +155,23 @@ func (t *Ticker) report(verdict, summary, next string, progress bool) Report {
 		f := false
 		r.Progress = &f
 	}
-	t.L.DB.QueryRow(`SELECT count(*) FROM work_units WHERE state IN ('pending', 'submitted')`).Scan(&r.Remaining)
+	not, args := t.notSkipped()
+	t.L.DB.QueryRow(`SELECT count(*) FROM work_units WHERE state IN ('pending', 'submitted')`+not, args...).Scan(&r.Remaining)
 	t.L.DB.QueryRow(`SELECT count(*) FROM work_units WHERE state = 'done'`).Scan(&r.Done)
 	return r
+}
+
+// notSkipped is a condition (with its arguments) that leaves out the
+// skipped recipes' units.
+func (t *Ticker) notSkipped() (string, []any) {
+	if len(t.Skip) == 0 {
+		return "", nil
+	}
+	args := make([]any, len(t.Skip))
+	for i, s := range t.Skip {
+		args[i] = s
+	}
+	return " AND recipe NOT IN (?" + strings.Repeat(", ?", len(t.Skip)-1) + ")", args
 }
 
 type pendingUnit struct {
@@ -173,8 +188,9 @@ type pendingUnit struct {
 func (t *Ticker) submitNext(ctx context.Context, caps *Caps) (taskID, summary string, err error) {
 	var recipeName string
 	var retry bool
-	err = t.L.DB.QueryRowContext(ctx, `SELECT recipe, attempts > 0 FROM work_units WHERE state = 'pending'
-		ORDER BY priority DESC, id LIMIT 1`).Scan(&recipeName, &retry)
+	not, args := t.notSkipped()
+	err = t.L.DB.QueryRowContext(ctx, `SELECT recipe, attempts > 0 FROM work_units WHERE state = 'pending'`+not+`
+		ORDER BY priority DESC, id LIMIT 1`, args...).Scan(&recipeName, &retry)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", nil
 	}

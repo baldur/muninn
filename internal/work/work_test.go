@@ -433,3 +433,30 @@ func TestPlanWithdrawsUnitsSummarizedSince(t *testing.T) {
 		t.Errorf("want only the summarized thread withdrawn: %v", u)
 	}
 }
+
+func TestSkippedRecipesWait(t *testing.T) {
+	e := newEnv(t)
+	e.email(t, "news", "Example News <news@example.com>", day(2019, 3, 1), "Invented newsletter.")
+	e.email(t, "chat", "Ada Example <ada@example.com>", day(2019, 3, 2), "Invented question")
+	e.email(t, "chat", "Me <"+owner+">", day(2019, 3, 3), "Invented answer")
+	os.WriteFile(e.v.Path(".machinefriends.json"), []byte(`{"cloud": "never"}`), 0o600)
+	mf := &fakeMF{t: t, caps: testCaps(), tasks: map[string]*Task{}}
+	ctx := context.Background()
+
+	tk := &Ticker{V: e.v, L: e.l, MF: mf, Skip: []string{"email-conversation", "email-long"}}
+	rep, err := tk.Tick(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mf.submitted) != 1 || !strings.Contains(mf.submitted[0].Title, "email-bulk") {
+		t.Fatalf("only the bulk mail goes: %+v", mf.submitted)
+	}
+	if rep.Remaining != 1 {
+		t.Errorf("remaining counts only what will be done: %d", rep.Remaining)
+	}
+	var waiting int
+	e.l.DB.QueryRow(`SELECT count(*) FROM work_units WHERE recipe = 'email-conversation' AND state = 'pending'`).Scan(&waiting)
+	if waiting != 1 {
+		t.Errorf("the skipped unit stays planned: %d", waiting)
+	}
+}

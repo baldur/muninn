@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"text/tabwriter"
 	"time"
@@ -132,7 +133,7 @@ func workPlan(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "threads %s; skipped %s (spam/trash only), %s (already summarized)\n",
 		num(st.Threads), num(st.SkippedSpamTrash), num(st.SkippedSummarized))
 	if st.Reprioritized > 0 {
-		fmt.Fprintf(out, "moved %s queued units to their recipe's current priority\n", num(st.Reprioritized))
+		fmt.Fprintf(out, "moved %s queued units to their current priority\n", num(st.Reprioritized))
 	}
 	if st.Withdrawn > 0 {
 		fmt.Fprintf(out, "withdrew %s queued units of threads skipped now (summarized since they were queued, or spam/trash only)\n", num(st.Withdrawn))
@@ -166,7 +167,7 @@ func workTick(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models, RequireManifest: needManifest}
+	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models, Skip: e.v.Config.Skip, RequireManifest: needManifest}
 	rep, err := t.Tick(context.Background())
 	if p := os.Getenv("MF_REPORT"); p != "" {
 		b, _ := json.Marshal(rep)
@@ -227,7 +228,11 @@ func workStatus(args []string, out io.Writer) error {
 	fmt.Fprintln(tw, "RECIPE\tPENDING\tIN BATCH\tDONE\tPARKED")
 	for _, n := range names {
 		c := byRecipe[n]
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", n, num(c.pending), num(c.submitted), num(c.done), num(c.parked))
+		label := n
+		if slices.Contains(e.v.Config.Skip, n) {
+			label += " (skipped)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", label, num(c.pending), num(c.submitted), num(c.done), num(c.parked))
 	}
 	tw.Flush()
 
@@ -363,7 +368,7 @@ func workRun(args []string, out io.Writer) error {
 		return fmt.Errorf("with MachineFriends the worker runs batches when the Mac is free: `muninn work install`, then `machinefriends chore add`. " +
 			"To run now without it, set [engine] kind = \"ollama\" in config.toml")
 	}
-	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models}
+	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models, Skip: e.v.Config.Skip}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	for n := 0; ; n++ {
