@@ -154,7 +154,9 @@ func init() {
 		// Priority 22: above the email backlog (20 and below), so every
 		// source gets read early and the timeline fills in across a life,
 		// not one mailbox first; below single documents (24-25).
-		Rigor: "standard", BatchSize: 12, Priority: 22, Kind: "label",
+		// BatchSize 24: each batch pays for understand, confirm and evaluate
+		// steps around the work; slices are short, so more per batch.
+		Rigor: "standard", BatchSize: 24, Priority: 22, Kind: "label",
 		Goal: `Each item is a slice of a data file from one of the archive owner's own exports (JSON, CSV or similar), ` +
 			`from a service the archive does not know in advance: chats with an assistant, fitness and sleep data, purchases, ` +
 			`locations, settings, logs... It holds one or more records (or part of one long record) in file order; a line may ` +

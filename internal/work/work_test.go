@@ -298,7 +298,7 @@ func TestTickCycle(t *testing.T) {
 		e.email(t, th, "Me <"+owner+">", day(2018, 1, 2+i), strings.Repeat("Invented answer. ", 900))
 	}
 	mf := &fakeMF{t: t, caps: testCaps(), tasks: map[string]*Task{}}
-	tk := &Ticker{V: e.v, L: e.l, MF: mf, RequireManifest: true}
+	tk := &Ticker{V: e.v, L: e.l, MF: mf, RequireManifest: true, Depth: 1} // one batch at a time, to follow each
 	ctx := context.Background()
 
 	// Without the local-only manifest nothing is sent.
@@ -451,8 +451,8 @@ func TestSkippedRecipesWait(t *testing.T) {
 	if len(mf.submitted) != 1 || !strings.Contains(mf.submitted[0].Title, "email-bulk") {
 		t.Fatalf("only the bulk mail goes: %+v", mf.submitted)
 	}
-	if rep.Remaining != 1 {
-		t.Errorf("remaining counts only what will be done: %d", rep.Remaining)
+	if rep.Remaining != MaxAttempts {
+		t.Errorf("remaining counts only what will be done (in attempts): %d", rep.Remaining)
 	}
 	var waiting int
 	e.l.DB.QueryRow(`SELECT count(*) FROM work_units WHERE recipe = 'email-conversation' AND state = 'pending'`).Scan(&waiting)
@@ -484,7 +484,7 @@ func TestRetriesAndFirstAttemptsTakeTurns(t *testing.T) {
 		if _, err := (&Ticker{V: e.v, L: e.l, MF: mf}).Tick(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if len(mf.submitted) != 1 || !strings.Contains(mf.submitted[0].Title, c.want) {
+		if len(mf.submitted) == 0 || !strings.Contains(mf.submitted[0].Title, c.want) {
 			t.Errorf("after a %s batch, %s goes next: %+v", c.last, c.want, mf.submitted)
 		}
 	}
@@ -495,5 +495,48 @@ func TestNoRecipeIsThoroughOnItsOwn(t *testing.T) {
 		if r.Rigor == "thorough" {
 			t.Errorf("%s: thorough marks retries (lastWasRetry); give it another rigor", name)
 		}
+	}
+}
+
+// Two batches are kept at MachineFriends; the next tick waits on the
+// oldest; a rejected batch still lowers the work left (in attempts), so a
+// run of rejections never looks like a stuck chore.
+func TestTwoInFlightAndRejectionsCountAsProgress(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 60; i++ {
+		th := fmt.Sprintf("t%d", i)
+		e.email(t, th, "Ada Example <ada@example.com>", day(2018, 1, 1+i%28), "Invented question "+th)
+		e.email(t, th, "Me <"+owner+">", day(2018, 2, 1+i%28), "Invented answer "+th)
+	}
+	os.WriteFile(e.v.Path(".machinefriends.json"), []byte(`{"cloud": "never"}`), 0o600)
+	ctx := context.Background()
+	if _, err := Plan(ctx, e.l, PlanOptions{OwnerEmails: []string{owner}}); err != nil {
+		t.Fatal(err)
+	}
+	mf := &fakeMF{t: t, caps: testCaps(), tasks: map[string]*Task{}}
+	tk := &Ticker{V: e.v, L: e.l, MF: mf, RequireManifest: true}
+	rep, err := tk.Tick(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mf.submitted) != InFlight || rep.Next != "task-1" {
+		t.Fatalf("first tick: %d submitted, next %q", len(mf.submitted), rep.Next)
+	}
+	before := rep.Remaining
+
+	// The first batch is rejected outright: nothing done, every unit back.
+	mf.tasks["task-1"] = &Task{ID: "task-1", State: "done", Verdict: "rejected"}
+	rep, err = tk.Tick(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mf.submitted) != InFlight+1 || rep.Next != "task-2" {
+		t.Fatalf("second tick: %d submitted, next %q (want the older running batch)", len(mf.submitted), rep.Next)
+	}
+	if rep.Remaining >= before {
+		t.Errorf("a rejected batch left the work left at %d (was %d)", rep.Remaining, before)
+	}
+	if rep.Progress != nil && !*rep.Progress {
+		t.Error("a collected batch reported no progress")
 	}
 }

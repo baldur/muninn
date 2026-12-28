@@ -39,7 +39,7 @@ func TestDocumentFlow(t *testing.T) {
 
 	os.WriteFile(e.v.Path(".machinefriends.json"), []byte(`{"cloud": "never"}`), 0o600)
 	mf := &fakeMF{t: t, caps: testCaps(), tasks: map[string]*Task{}}
-	tk := &Ticker{V: e.v, L: e.l, MF: mf, RequireManifest: true}
+	tk := &Ticker{V: e.v, L: e.l, MF: mf, RequireManifest: true, Depth: 1} // one batch at a time, to follow each
 	ctx := context.Background()
 
 	// Documents outrank images.

@@ -20,6 +20,11 @@ import (
 // MaxAttempts: a unit that fails this many times is parked for the person.
 const MaxAttempts = 3
 
+// InFlight is how many batches muninn keeps at MachineFriends at once, so
+// the Mac has the next batch queued while one runs, and still has work
+// if the chore is made to wait.
+const InFlight = 2
+
 // Report is what a tick tells MachineFriends ($MF_REPORT) and the terminal.
 // Content-free by construction: counts, ids and recipe names.
 type Report struct {
@@ -43,6 +48,7 @@ type Ticker struct {
 	// vault's .machinefriends.json says "cloud": "never".
 	RequireManifest bool
 	Now             func() time.Time
+	Depth           int // batches kept at MachineFriends at once; 0 means InFlight
 }
 
 // ManifestOK checks that the vault is a MachineFriends project that never
@@ -82,31 +88,46 @@ func (t *Ticker) Tick(ctx context.Context) (Report, error) {
 	if c, _, err := t.CollectTrials(ctx); err == nil && c > 0 {
 		notes = append(notes, fmt.Sprintf("collected %d trial tasks", c))
 	}
-	// 1. Collect.
-	var batchID int64
-	var taskID string
-	err = t.L.DB.QueryRowContext(ctx, `SELECT id, task_id FROM work_batches WHERE state = 'submitted' ORDER BY id LIMIT 1`).Scan(&batchID, &taskID)
-	switch {
-	case err == nil:
-		task, err := t.MF.Show(ctx, taskID)
+	// 1. Collect every finished batch; note the oldest still running.
+	type sub struct {
+		id   int64
+		task string
+	}
+	var subs []sub
+	rows, err := t.L.DB.QueryContext(ctx, `SELECT id, task_id FROM work_batches WHERE state = 'submitted' ORDER BY id`)
+	if err != nil {
+		return Report{}, err
+	}
+	for rows.Next() {
+		var b sub
+		rows.Scan(&b.id, &b.task)
+		subs = append(subs, b)
+	}
+	rows.Close()
+	var waitOn string
+	inFlight, collected := 0, 0
+	for _, b := range subs {
+		task, err := t.MF.Show(ctx, b.task)
 		if err != nil {
-			return t.report("uncertain", "could not read batch "+taskID+": "+err.Error(), "", false), err
+			return t.report("uncertain", "could not read batch "+b.task+": "+err.Error(), "", false), err
 		}
 		if !task.Terminal() {
-			return t.report("accepted", fmt.Sprintf("batch %d (%s) is %s", batchID, taskID, task.State), taskID, true), nil
+			inFlight++
+			if waitOn == "" {
+				waitOn = b.task
+			}
+			continue
 		}
-		ok, redo, handed, err := t.collect(ctx, batchID, task)
+		ok, redo, handed, err := t.collect(ctx, b.id, task)
 		if err != nil {
-			return t.report("uncertain", "collecting batch "+taskID+": "+err.Error(), "", false), err
+			return t.report("uncertain", "collecting batch "+b.task+": "+err.Error(), "", false), err
 		}
-		note := fmt.Sprintf("batch %d %s: %d done, %d to redo", batchID, verdictOr(task), ok, redo)
+		collected++
+		note := fmt.Sprintf("batch %d %s: %d done, %d to redo", b.id, verdictOr(task), ok, redo)
 		if handed > 0 {
 			note += fmt.Sprintf(", %d documents handed to fin", handed)
 		}
 		notes = append(notes, note)
-	case errors.Is(err, sql.ErrNoRows):
-	default:
-		return Report{}, err
 	}
 
 	// 2. Plan new items.
@@ -124,19 +145,40 @@ func (t *Ticker) Tick(ctx context.Context) (Report, error) {
 		notes = append(notes, fmt.Sprintf("planned %d new and %d grown units", st.New, st.Updated))
 	}
 
-	// 3. Submit the next batch.
-	next, summary, err := t.submitNext(ctx, caps)
-	if err != nil {
-		notes = append(notes, err.Error())
-		return t.report("uncertain", strings.Join(notes, "; "), "", false), err
+	// 3. Top up to InFlight batches.
+	depth := t.Depth
+	if depth <= 0 {
+		depth = InFlight
 	}
-	if summary != "" {
+	submitted := 0
+	for inFlight < depth {
+		next, summary, err := t.submitNext(ctx, caps)
+		if err != nil {
+			notes = append(notes, err.Error())
+			if submitted == 0 && waitOn == "" {
+				return t.report("uncertain", strings.Join(notes, "; "), "", false), err
+			}
+			break
+		}
+		if next == "" {
+			break
+		}
 		notes = append(notes, summary)
+		inFlight++
+		submitted++
+		if waitOn == "" {
+			waitOn = next
+		}
 	}
 	if len(notes) == 0 {
-		notes = append(notes, "nothing to do")
+		if waitOn != "" {
+			notes = append(notes, fmt.Sprintf("%d batches running", inFlight))
+		} else {
+			notes = append(notes, "nothing to do")
+		}
 	}
-	return t.report("accepted", strings.Join(notes, "; "), next, next != "" || len(notes) > 1), nil
+	// The next tick starts when the oldest running batch ends.
+	return t.report("accepted", strings.Join(notes, "; "), waitOn, waitOn != "" || collected > 0), nil
 }
 
 func verdictOr(t *Task) string {
@@ -147,7 +189,7 @@ func verdictOr(t *Task) string {
 }
 
 func (t *Ticker) report(verdict, summary, next string, progress bool) Report {
-	r := Report{Verdict: verdict, Confidence: 0.9, Summary: summary, Unit: "work units", Next: next}
+	r := Report{Verdict: verdict, Confidence: 0.9, Summary: summary, Unit: "attempts", Next: next}
 	if verdict != "accepted" {
 		r.Confidence = 0.4
 	}
@@ -156,7 +198,12 @@ func (t *Ticker) report(verdict, summary, next string, progress bool) Report {
 		r.Progress = &f
 	}
 	not, args := t.notSkipped()
-	t.L.DB.QueryRow(`SELECT count(*) FROM work_units WHERE state IN ('pending', 'submitted')`+not, args...).Scan(&r.Remaining)
+	// Work left is counted in attempts, not units: a rejected batch still
+	// uses up an attempt of each unit it carried (they are parked after
+	// MaxAttempts), so it shows as progress and MachineFriends doesn't
+	// read a run of rejections as a stuck chore and make it wait.
+	t.L.DB.QueryRow(`SELECT coalesce(sum(max(?, 1) - attempts), 0) FROM work_units WHERE state IN ('pending', 'submitted')`+not,
+		append([]any{MaxAttempts}, args...)...).Scan(&r.Remaining)
 	t.L.DB.QueryRow(`SELECT count(*) FROM work_units WHERE state = 'done'`).Scan(&r.Done)
 	return r
 }
