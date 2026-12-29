@@ -20,10 +20,11 @@ import (
 // MaxAttempts: a unit that fails this many times is parked for the person.
 const MaxAttempts = 3
 
-// InFlight is how many batches muninn keeps at MachineFriends at once, so
+// InFlight is how many batches muninn keeps at MachineFriends at once (with
+// worker.local_parallel at 2, two run while the third waits), so
 // the Mac has the next batch queued while one runs, and still has work
 // if the chore is made to wait.
-const InFlight = 2
+const InFlight = 3
 
 // Report is what a tick tells MachineFriends ($MF_REPORT) and the terminal.
 // Content-free by construction: counts, ids and recipe names.

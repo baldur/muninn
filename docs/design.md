@@ -97,7 +97,7 @@ Recipes to add as readers arrive:
 
 Queue order: documents (24–25) first, then data-file slices (22), then email conversations (20), long emails (15), images (5) and bulk mail (0). Data slices go ahead of the email backlog so every source is read early and the timeline fills in across a life rather than one mailbox first. A unit's priority is its recipe's priority × 100 plus a score under 100, so recipes never overlap: the score (for email, more messages and the user taking part) only orders units of one recipe. `work plan` moves queued units when the scheme or a recipe's priority changes.
 
-Keeping the Mac busy: each tick collects every finished batch and tops up to two at MachineFriends (`InFlight`), and asks to run again when the oldest ends. Work left is reported in attempts, not units: a rejected batch uses up an attempt of each of its units, so it counts as progress and MachineFriends doesn't back the chore off after a run of rejections.
+Keeping the Mac busy: each tick collects every finished batch and tops up to three at MachineFriends (`InFlight`; two run at once with `worker.local_parallel` 2, the third waits), and asks to run again when the oldest ends. Work left is reported in attempts, not units: a rejected batch uses up an attempt of each of its units, so it counts as progress and MachineFriends doesn't back the chore off after a run of rejections.
 - `photo-day` (vision, fast model): the day's photos as a whole-input task, giving scene, caption, place hints and an event label.
 - Photo descriptions could reuse what an existing MachineFriends photo chore (e.g. an S3 vault chore) already produced.
 - `activity-week` (text over structured data): a weekly digest of Strava/location data for the timeline.

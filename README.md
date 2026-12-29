@@ -190,7 +190,7 @@ right:
    - Long threads give every message a fair share of the space.
    - Years-long chat logs are split at year boundaries.
    - Long documents keep their beginning and end.
-4. **Run.** One batch is one task, local only, with answers forced into the schema. Two batches are kept queued, so the Mac starts the next as soon as one ends.
+4. **Run.** One batch is one task, local only, with answers forced into the schema. Three batches are kept at MachineFriends, so with two running at once (`worker.local_parallel`) the next is always waiting. Mark the chore `light` (`machinefriends chore set muninn light`) so its tick runs beside them.
 5. **Collect (code).** Checked answers become derivations, and failures are redone alone under a stricter check. After three tries a unit is parked for you (`muninn work retry`).
    - When a classified document turns out to have a date, the item gets it, so it shows in your timeline.
    - Its sensitivity (finance, health, identity) is recorded too.
