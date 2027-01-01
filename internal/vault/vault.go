@@ -29,6 +29,7 @@ type Config struct {
 	FinHandoff  bool              `toml:"fin_handoff"`  // copy financial documents into fin's inbox; off unless set, and needs fin_home
 	Models      map[string]string `toml:"models"`       // recipe -> MachineFriends model name, overriding the automatic pick
 	Skip        []string          `toml:"skip_recipes"` // recipes whose units stay planned but are never submitted
+	Turns       []string          `toml:"take_turns"`   // recipes that take turns, batch by batch, whatever their priority
 	RawRoots    []string          `toml:"raw_roots"`    // other places raw/ exports may live (an external drive)
 	Engine      Engine            `toml:"engine"`
 }
@@ -149,6 +150,10 @@ kind = "machinefriends"
 # when the recipe is taken off this list. For example newsletters and
 # receipts (email-bulk):
 # skip_recipes = ["email-bulk"]
+
+# Recipes that take turns, batch by batch, instead of the higher-priority
+# one going first until it is done. For example records and email:
+# take_turns = ["records-describe", "email-conversation"]
 
 # Which MachineFriends model handles each recipe. Leave empty to let muninn
 # pick from what MachineFriends offers (local models only, always).

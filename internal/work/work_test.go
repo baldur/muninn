@@ -540,3 +540,46 @@ func TestTwoInFlightAndRejectionsCountAsProgress(t *testing.T) {
 		t.Error("a collected batch reported no progress")
 	}
 }
+
+func TestRecipesTakeTurns(t *testing.T) {
+	for _, c := range []struct {
+		turns     []string
+		lastBatch string // recipe of the latest first-attempt batch
+		want, why string
+	}{
+		{nil, "email-conversation", "email-conversation", "without take_turns, priority decides"},
+		{[]string{"email-conversation", "email-bulk"}, "email-conversation", "email-bulk", "the other recipe's turn"},
+		{[]string{"email-conversation", "email-bulk"}, "email-bulk", "email-conversation", "and back"},
+		{[]string{"email-conversation", "email-bulk"}, "", "email-bulk", "one that never had a batch goes first"},
+	} {
+		e := newEnv(t)
+		e.email(t, "news", "Example News <news@example.com>", day(2019, 3, 1), "Invented newsletter.")
+		e.email(t, "chat", "Ada Example <ada@example.com>", day(2019, 3, 2), "Invented question")
+		e.email(t, "chat", "Me <"+owner+">", day(2019, 3, 3), "Invented answer")
+		os.WriteFile(e.v.Path(".machinefriends.json"), []byte(`{"cloud": "never"}`), 0o600)
+		ctx := context.Background()
+		if _, err := Plan(ctx, e.l, PlanOptions{OwnerEmails: []string{owner}}); err != nil {
+			t.Fatal(err)
+		}
+		e.l.DB.Exec(`UPDATE work_units SET priority = 100000 WHERE recipe = 'email-conversation'`)
+		if c.lastBatch == "" {
+			// only the other one had a batch
+			e.l.DB.Exec(`INSERT INTO work_batches(recipe, model, rigor, n_units, dir, submitted_at, state)
+				VALUES ('email-conversation', 'm', 'standard', 1, '', '2019-01-01T00:00:00Z', 'collected')`)
+		} else {
+			e.l.DB.Exec(`INSERT INTO work_batches(recipe, model, rigor, n_units, dir, submitted_at, state)
+				VALUES (?, 'm', 'standard', 1, '', '2019-01-01T00:00:00Z', 'collected')`, c.lastBatch)
+		}
+		mf := &fakeMF{t: t, caps: testCaps(), tasks: map[string]*Task{}}
+		if _, err := (&Ticker{V: e.v, L: e.l, MF: mf, Turns: c.turns}).Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if len(mf.submitted) == 0 || !strings.Contains(mf.submitted[0].Title, c.want+"/") {
+			titles := []string{}
+			for _, s := range mf.submitted {
+				titles = append(titles, s.Title)
+			}
+			t.Errorf("%s: want %s first, submitted %v", c.why, c.want, titles)
+		}
+	}
+}

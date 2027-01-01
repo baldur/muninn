@@ -167,7 +167,7 @@ func workTick(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models, Skip: e.v.Config.Skip, RequireManifest: needManifest}
+	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models, Skip: e.v.Config.Skip, Turns: e.v.Config.Turns, RequireManifest: needManifest}
 	rep, err := t.Tick(context.Background())
 	if p := os.Getenv("MF_REPORT"); p != "" {
 		b, _ := json.Marshal(rep)
@@ -231,6 +231,8 @@ func workStatus(args []string, out io.Writer) error {
 		label := n
 		if slices.Contains(e.v.Config.Skip, n) {
 			label += " (skipped)"
+		} else if slices.Contains(e.v.Config.Turns, n) {
+			label += " (takes turns)"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", label, num(c.pending), num(c.submitted), num(c.done), num(c.parked))
 	}
@@ -368,7 +370,7 @@ func workRun(args []string, out io.Writer) error {
 		return fmt.Errorf("with MachineFriends the worker runs batches when the Mac is free: `muninn work install`, then `machinefriends chore add`. " +
 			"To run now without it, set [engine] kind = \"ollama\" in config.toml")
 	}
-	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models, Skip: e.v.Config.Skip}
+	t := &work.Ticker{V: e.v, L: e.l, MF: mf, Models: e.v.Config.Models, Skip: e.v.Config.Skip, Turns: e.v.Config.Turns}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	for n := 0; ; n++ {

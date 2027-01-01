@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,7 @@ type Ticker struct {
 	MF     MF
 	Models map[string]string // recipe → model name override (from config)
 	Skip   []string          // recipes never submitted (from config); their units wait
+	Turns  []string          // recipes that take turns, batch by batch (from config)
 	// RequireManifest: with MachineFriends, refuse to submit unless the
 	// vault's .machinefriends.json says "cloud": "never".
 	RequireManifest bool
@@ -222,6 +224,38 @@ func (t *Ticker) notSkipped() (string, []any) {
 	return " AND recipe NOT IN (?" + strings.Repeat(", ?", len(t.Skip)-1) + ")", args
 }
 
+// turn: when the picked recipe is one of those that take turns, the one of
+// them (with units of the same kind pending: first attempts or retries)
+// whose last batch of that kind is the oldest, or that never had one, goes
+// instead. Recipes not on the list keep the priority order.
+func (t *Ticker) turn(ctx context.Context, picked string, retry bool) string {
+	if !slices.Contains(t.Turns, picked) {
+		return picked
+	}
+	kind, batchKind := "attempts = 0", "rigor <> 'thorough'"
+	if retry {
+		kind, batchKind = "attempts > 0", "rigor = 'thorough'"
+	}
+	best, bestLast := picked, int64(1<<62)
+	for _, name := range t.Turns {
+		if slices.Contains(t.Skip, name) {
+			continue
+		}
+		var has int
+		t.L.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_units WHERE state = 'pending' AND recipe = ? AND `+kind+`)`, name).Scan(&has)
+		if has == 0 {
+			continue
+		}
+		var last sql.NullInt64
+		t.L.DB.QueryRowContext(ctx, `SELECT max(id) FROM work_batches WHERE recipe = ? AND `+batchKind, name).Scan(&last)
+		at := last.Int64 // 0: never had a batch, so it goes first
+		if at < bestLast {
+			best, bestLast = name, at
+		}
+	}
+	return best
+}
+
 // lastWasRetry: the latest batch submitted was a retry (retries are the
 // only batches sent "thorough"; no recipe's own rigor is).
 func (t *Ticker) lastWasRetry(ctx context.Context) bool {
@@ -264,6 +298,7 @@ func (t *Ticker) submitNext(ctx context.Context, caps *Caps) (taskID, summary st
 			recipeName, retry = fresh, false
 		}
 	}
+	recipeName = t.turn(ctx, recipeName, retry)
 	r, ok := Recipes[recipeName]
 	if !ok {
 		return "", "", fmt.Errorf("unknown recipe %q", recipeName)
